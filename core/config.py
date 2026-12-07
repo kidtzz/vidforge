@@ -42,10 +42,13 @@ class Settings:
     tiktok_client_secret: str = os.getenv("TIKTOK_CLIENT_SECRET", "")
     claude_api_key: str = os.getenv("CLAUDE_API_KEY", "")
     claude_model: str = os.getenv("CLAUDE_MODEL", "claude-3-5-sonnet-latest")
+    watermark_text: str = os.getenv("WATERMARK_TEXT", "")
 
 
 settings = Settings()
 settings.output_dir.mkdir(parents=True, exist_ok=True)
+CREDENTIALS_DIR = BASE_DIR / "credentials"
+CREDENTIALS_DIR.mkdir(parents=True, exist_ok=True)
 if Path(settings.ffmpeg_path).is_file():
     _ff_dir = str(Path(settings.ffmpeg_path).parent)
     if _ff_dir not in os.environ.get("PATH", ""):

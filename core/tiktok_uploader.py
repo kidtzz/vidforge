@@ -13,16 +13,16 @@ from typing import Any
 
 import httpx
 
-from core.config import BASE_DIR, settings
+from core.config import CREDENTIALS_DIR, settings
 
-TOKEN_FILE = BASE_DIR / "tiktok_token.json"
+TOKEN_FILE = CREDENTIALS_DIR / "tiktok_token.json"
 REDIRECT_URI = f"http://{settings.host}:{settings.port}/api/tiktok/callback"
 _PKCE_VERIFIERS: dict[str, str] = {}
 
 
 def _token_path(account: str = "akun1") -> Path:
     safe_acc = "".join(c for c in account if c.isalnum() or c in ("_", "-")) or "akun1"
-    p = BASE_DIR / f"tiktok_token_{safe_acc}.json"
+    p = CREDENTIALS_DIR / f"tiktok_token_{safe_acc}.json"
     if safe_acc == "akun1" and not p.exists() and TOKEN_FILE.exists():
         return TOKEN_FILE
     return p

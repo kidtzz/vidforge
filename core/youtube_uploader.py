@@ -5,14 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from core.config import BASE_DIR
+from core.config import CREDENTIALS_DIR
 
 SCOPES = [
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.readonly",
 ]
-CLIENT_SECRETS_FILE = BASE_DIR / "client_secrets.json"
-TOKEN_FILE = BASE_DIR / "youtube_token.json"
+CLIENT_SECRETS_FILE = CREDENTIALS_DIR / "client_secrets.json"
+TOKEN_FILE = CREDENTIALS_DIR / "youtube_token.json"
 
 
 def upload_short(
@@ -37,7 +37,7 @@ def upload_short(
     from googleapiclient.http import MediaFileUpload
 
     safe_acc = "".join(c for c in account if c.isalnum() or c in ("_", "-")) or "akun1"
-    token_file = BASE_DIR / f"youtube_token_{safe_acc}.json"
+    token_file = CREDENTIALS_DIR / f"youtube_token_{safe_acc}.json"
     if safe_acc == "akun1" and not token_file.exists() and TOKEN_FILE.exists():
         token_file = TOKEN_FILE
 
@@ -86,7 +86,7 @@ def get_youtube_analytics(account: str = "akun1") -> dict[str, Any]:
     from googleapiclient.discovery import build
 
     safe_acc = "".join(c for c in account if c.isalnum() or c in ("_", "-")) or "akun1"
-    token_file = BASE_DIR / f"youtube_token_{safe_acc}.json"
+    token_file = CREDENTIALS_DIR / f"youtube_token_{safe_acc}.json"
     if safe_acc == "akun1" and not token_file.exists() and TOKEN_FILE.exists():
         token_file = TOKEN_FILE
 

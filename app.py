@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Stre
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from core.config import BASE_DIR, settings
+from core.config import BASE_DIR, CREDENTIALS_DIR, settings
 from core.job_queue import job_queue
 from core.module_loader import load_modules
 
@@ -52,7 +52,7 @@ def list_modules() -> list[dict[str, Any]]:
 
 @app.post("/api/cookies/upload")
 async def upload_cookies(file: UploadFile = File(...)) -> dict[str, str]:
-    dest = BASE_DIR / "cookies.txt"
+    dest = CREDENTIALS_DIR / "cookies.txt"
     dest.write_bytes(await file.read())
     return {"status": "saved", "path": str(dest)}
 

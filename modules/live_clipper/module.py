@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from core.caption_helper import write_word_ass_subtitles
-from core.config import BASE_DIR, settings
+from core.config import BASE_DIR, CREDENTIALS_DIR, settings
 from core.ffmpeg_helper import ffmpeg_helper
 from core.job_queue import Job
 from core.llm_helper import get_llm_client
@@ -87,7 +87,7 @@ def _get_live_stream_info(url: str) -> tuple[str, str, str]:
         "quiet": True,
         "no_warnings": True,
     }
-    cookie_file = BASE_DIR / "cookies.txt"
+    cookie_file = CREDENTIALS_DIR / "cookies.txt"
     if cookie_file.exists():
         opts["cookiefile"] = str(cookie_file)
     with yt_dlp.YoutubeDL(opts) as ydl:

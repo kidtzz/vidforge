@@ -583,6 +583,20 @@ def _render_clip(
     duration = max(1.0, end - start)
 
     hook_filter = ""
+    if settings.watermark_text.strip():
+        wm = (
+            settings.watermark_text.strip()[:30]
+            .replace("\\", "\\\\")
+            .replace(":", "\\:")
+            .replace("'", "\\'")
+        )
+        font_opt = ""
+        if Path("C:/Windows/Fonts/arial.ttf").exists():
+            font_opt = "fontfile='C\\:/Windows/Fonts/arial.ttf':"
+        hook_filter = (
+            f",drawtext={font_opt}text='{wm}':fontcolor=white@0.35:fontsize=22:"
+            "x=w-tw-28:y=36"
+        )
 
     raw_clip = output_path.with_name(f"_raw_{output_path.stem}.mp4")
     try:
