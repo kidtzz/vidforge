@@ -1,0 +1,296 @@
+"""FastAPI entrypoint for VidForge."""
+
+from __future__ import annotations
+
+import io
+import os
+import uuid
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from dotenv import set_key
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from core.config import BASE_DIR, settings
+from core.job_queue import job_queue
+from core.module_loader import load_modules
+
+app = FastAPI(title="VidForge", version="0.1.0")
+
+MODULES = load_modules()
+
+STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount("/outputs", StaticFiles(directory=str(settings.output_dir)), name="outputs")
+
+
+class JobCreateRequest(BaseModel):
+    module_id: str
+    input_data: dict[str, Any] = {}
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {"status": "ok", "modules_loaded": len(MODULES)}
+
+
+@app.get("/api/modules")
+def list_modules() -> list[dict[str, Any]]:
+    return [mod.to_metadata() for mod in MODULES.values()]
+
+
+@app.post("/api/cookies/upload")
+async def upload_cookies(file: UploadFile = File(...)) -> dict[str, str]:
+    dest = BASE_DIR / "cookies.txt"
+    dest.write_bytes(await file.read())
+    return {"status": "saved", "path": str(dest)}
+
+
+@app.post("/api/upload")
+async def upload_files(files: list[UploadFile] = File(...)) -> dict[str, list[str]]:
+    upload_dir = settings.output_dir / "_uploads" / uuid.uuid4().hex[:10]
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    saved_paths: list[str] = []
+    for f in files:
+        if not f.filename:
+            continue
+        dest = upload_dir / Path(f.filename).name
+        dest.write_bytes(await f.read())
+        saved_paths.append(str(dest))
+    return {"paths": saved_paths}
+
+
+@app.post("/api/jobs")
+def create_job(payload: JobCreateRequest) -> dict[str, Any]:
+    mod = MODULES.get(payload.module_id)
+    if not mod:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Modul '{payload.module_id}' tidak ditemukan.",
+        )
+
+    for field in mod.input_schema:
+        if field.get("required") and not payload.input_data.get(field["name"]):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Field '{field.get('label', field['name'])}' wajib diisi.",
+            )
+
+    job = job_queue.submit(mod.id, payload.input_data, mod.run)
+    return job.to_dict()
+
+
+@app.get("/api/jobs")
+def list_jobs() -> list[dict[str, Any]]:
+    return job_queue.list_jobs()
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str) -> dict[str, Any]:
+    job = job_queue.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job tidak ditemukan.")
+    return job.to_dict()
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict[str, str]:
+    if not job_queue.cancel(job_id):
+        raise HTTPException(status_code=404, detail="Job tidak ditemukan.")
+    return {"status": "cancelled", "id": job_id}
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str) -> dict[str, str]:
+    if not job_queue.delete(job_id):
+        raise HTTPException(status_code=404, detail="Job tidak ditemukan.")
+    return {"status": "deleted", "id": job_id}
+
+
+@app.get("/api/jobs/{job_id}/download-zip")
+def download_job_zip(job_id: str) -> StreamingResponse:
+    job_dir = settings.output_dir / job_id
+    if not job_dir.exists():
+        raise HTTPException(status_code=404, detail="Job tidak ditemukan.")
+    files = list(job_dir.glob("*.mp4")) + list(job_dir.glob("*.jpg"))
+    if not files:
+        raise HTTPException(status_code=404, detail="Tidak ada file video untuk diunduh.")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for f in files:
+            zf.write(f, arcname=f.name)
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="vidforge_{job_id}.zip"'},
+    )
+
+
+@app.get("/api/settings")
+def get_settings_api() -> dict[str, str]:
+    return {
+        "LLM_PROVIDER": os.getenv("LLM_PROVIDER", settings.llm_provider),
+        "LLM_API_KEY": os.getenv("LLM_API_KEY", settings.llm_api_key),
+        "LLM_BASE_URL": os.getenv("LLM_BASE_URL", settings.llm_base_url),
+        "LLM_MODEL": os.getenv("LLM_MODEL", settings.llm_model),
+        "TTS_PROVIDER": os.getenv("TTS_PROVIDER", settings.tts_provider),
+        "TTS_API_KEY": os.getenv("TTS_API_KEY", settings.tts_api_key),
+        "IMAGE_PROVIDER": os.getenv("IMAGE_PROVIDER", settings.image_provider),
+        "IMAGE_API_KEY": os.getenv("IMAGE_API_KEY", settings.image_api_key),
+        "FFMPEG_PATH": os.getenv("FFMPEG_PATH", settings.ffmpeg_path),
+    }
+
+
+@app.post("/api/settings")
+def save_settings_api(payload: dict[str, str]) -> dict[str, str]:
+    env_file = BASE_DIR / ".env"
+    if not env_file.exists():
+        env_file.write_text("", encoding="utf-8")
+    allowed = {
+        "LLM_PROVIDER",
+        "LLM_API_KEY",
+        "LLM_BASE_URL",
+        "LLM_MODEL",
+        "TTS_PROVIDER",
+        "TTS_API_KEY",
+        "IMAGE_PROVIDER",
+        "IMAGE_API_KEY",
+        "FFMPEG_PATH",
+    }
+    for k, v in payload.items():
+        if k in allowed:
+            set_key(str(env_file), k, str(v))
+            os.environ[k] = str(v)
+    return {"status": "saved"}
+
+
+class RegenerateSceneRequest(BaseModel):
+    scene_index: int
+
+
+@app.post("/api/jobs/{job_id}/regenerate-scene")
+def regenerate_job_scene(job_id: str, payload: RegenerateSceneRequest) -> dict[str, Any]:
+    job_dir = settings.output_dir / job_id
+    if not job_dir.exists():
+        raise HTTPException(status_code=404, detail="Job tidak ditemukan.")
+    from modules.ai_animation.module import regenerate_scene
+
+    try:
+        return regenerate_scene(job_dir, payload.scene_index)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class YouTubeUploadRequest(BaseModel):
+    job_id: str
+    filename: str
+    title: str
+    description: str = ""
+    privacy_status: str = "private"
+    account: str = "akun1"
+
+
+@app.post("/api/youtube/upload")
+def upload_to_youtube(payload: YouTubeUploadRequest) -> dict[str, Any]:
+    from core.youtube_uploader import upload_short
+
+    video_path = settings.output_dir / payload.job_id / payload.filename
+    try:
+        res = upload_short(
+            video_path=video_path,
+            title=payload.title,
+            description=payload.description,
+            privacy_status=payload.privacy_status,
+            account=payload.account,
+        )
+        job = job_queue.get(payload.job_id)
+        if job and job.result and isinstance(job.result.get("videos"), list):
+            for v in job.result["videos"]:
+                if v.get("filename") == payload.filename:
+                    v["youtube_url"] = res["url"]
+            job._persist()
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/youtube/analytics")
+def youtube_analytics(account: str = "akun1") -> dict[str, Any]:
+    from core.youtube_uploader import get_youtube_analytics
+
+    try:
+        return get_youtube_analytics(account)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/tiktok/analytics")
+def tiktok_analytics(account: str = "akun1") -> dict[str, Any]:
+    from core.tiktok_uploader import get_tiktok_analytics
+
+    try:
+        return get_tiktok_analytics(account)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/tiktok/auth")
+def tiktok_auth(account: str = "akun1") -> RedirectResponse:
+    from core.tiktok_uploader import get_auth_url
+
+    return RedirectResponse(get_auth_url(account))
+
+
+@app.get("/api/tiktok/callback")
+def tiktok_callback(code: str, state: str = "") -> HTMLResponse:
+    from core.tiktok_uploader import exchange_code
+
+    exchange_code(code, state)
+    return HTMLResponse(
+        "<h3>Login TikTok berhasil!</h3><p>Silakan tutup tab ini dan klik Upload ke TikTok lagi.</p>"
+    )
+
+
+class TikTokUploadRequest(BaseModel):
+    job_id: str
+    filename: str
+    account: str = "akun1"
+
+
+@app.post("/api/tiktok/upload")
+def upload_to_tiktok(payload: TikTokUploadRequest) -> dict[str, Any]:
+    from core.tiktok_uploader import upload_tiktok_inbox
+
+    video_path = settings.output_dir / payload.job_id / payload.filename
+    try:
+        res = upload_tiktok_inbox(video_path, account=payload.account)
+        job = job_queue.get(payload.job_id)
+        if job and job.result and isinstance(job.result.get("videos"), list):
+            for v in job.result["videos"]:
+                if v.get("filename") == payload.filename:
+                    v["tiktok_uploaded"] = True
+            job._persist()
+        return res
+    except PermissionError:
+        raise HTTPException(status_code=401, detail="TIKTOK_AUTH_REQUIRED")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("app:app", host=settings.host, port=settings.port, reload=True)

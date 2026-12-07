@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VidForge</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/style.css?v=40" />
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>VidForge</h1>
+        <span class="badge">Studio</span>
+      </div>
+      <nav class="module-list" style="margin-bottom:12px;padding-bottom:12px;border-bottom:1px solid var(--border);">
+        <button id="nav-analytics" class="module-btn" type="button">Analitik</button>
+      </nav>
+      <nav id="module-list" class="module-list"></nav>
+      <nav class="module-list" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
+        <button id="nav-history" class="module-btn" type="button">Riwayat</button>
+      </nav>
+    </aside>
+
+    <main class="main">
+      <section class="panel" id="workspace">
+        <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <div>
+            <h2 id="module-title">Memuat modul...</h2>
+            <p id="module-desc" class="muted"></p>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <button id="btn-upload-cookies" class="btn-icon hidden" type="button" title="Upload cookies.txt">🍪 Cookies</button>
+            <button id="btn-ai-settings" class="btn-icon hidden" type="button" title="Pengaturan AI">⚙ AI</button>
+          </div>
+        </div>
+
+        <form id="module-form" class="form-grid"></form>
+
+        <div id="status-box" class="status-box hidden">
+          <div class="status-row">
+            <span id="status-badge" class="pill">queued</span>
+            <span id="status-stage" class="stage-text">Menunggu...</span>
+            <span id="status-percent" class="percent-text">0%</span>
+            <button id="btn-cancel-job" class="btn-icon hidden" type="button" style="color:var(--error);border-color:rgba(248,113,113,0.4);">Cancel</button>
+            <button id="btn-new-job" class="btn-icon hidden" type="button">Buat Baru</button>
+          </div>
+          <div class="progress-track">
+            <div id="progress-bar" class="progress-bar" style="width: 0%"></div>
+          </div>
+          <pre id="status-logs" class="cli-logs hidden"></pre>
+          <pre id="status-error" class="error-text hidden" style="white-space:pre-wrap;max-height:180px;overflow:auto;background:#fef2f2;padding:10px;border-radius:6px;border:1px solid #fecaca;"></pre>
+        </div>
+      </section>
+
+      <section class="panel hidden" id="results-section">
+        <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+          <h3>Hasil</h3>
+          <a id="btn-download-zip" class="btn-download hidden" href="#">Download Semua</a>
+        </div>
+        <div id="results-grid" class="results-grid" style="margin-top:16px;"></div>
+      </section>
+
+      <section class="panel hidden" id="history-section">
+        <div class="panel-header">
+          <h2>Riwayat</h2>
+        </div>
+        <div id="history-list" class="form-grid"></div>
+      </section>
+
+      <section class="hidden" id="analytics-section" style="grid-column:1 / -1;height:100%;overflow-y:auto;">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:12px;align-items:start;">
+          <div class="panel">
+            <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
+              <h2 style="margin:0;">YouTube</h2>
+              <select id="analytics-account" style="background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:6px 10px;font-size:0.86rem;">
+                <option value="akun1">Akun 1</option>
+                <option value="akun2">Akun 2</option>
+                <option value="akun3">Akun 3</option>
+              </select>
+            </div>
+            <div id="analytics-content" class="form-grid"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
+              <h2 style="margin:0;">TikTok</h2>
+              <select id="tiktok-analytics-account" style="background:var(--surface-2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:6px 10px;font-size:0.86rem;">
+                <option value="akun1">Akun 1</option>
+                <option value="akun2">Akun 2</option>
+                <option value="akun3">Akun 3</option>
+              </select>
+            </div>
+            <div id="tiktok-analytics-content" class="form-grid"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="ai-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Pengaturan AI</h3>
+        <button id="btn-close-ai" class="btn-icon" type="button">✕</button>
+      </div>
+      <div id="ai-modal-fields" class="form-grid"></div>
+      <div style="display:flex;justify-content:flex-end;margin-top:14px;">
+        <button id="btn-save-ai" class="btn-primary" type="button">Simpan</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=48"></script>
+</body>
+</html>

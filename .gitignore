@@ -1,0 +1,9 @@
+.env
+client_secrets.json
+youtube_token*.json
+tiktok_token*.json
+cookies.txt
+outputs/
+__pycache__/
+*.pyc
+.venv/
