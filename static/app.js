@@ -75,10 +75,18 @@ const historyListEl = document.getElementById("history-list");
 const analyticsSectionEl = document.getElementById("analytics-section");
 const analyticsContentEl = document.getElementById("analytics-content");
 const analyticsAccountEl = document.getElementById("analytics-account");
+const scheduleSectionEl = document.getElementById("schedule-section");
+const scheduleContentEl = document.getElementById("schedule-content");
+document.getElementById("nav-schedule").onclick = () => showSchedule();
+document.getElementById("btn-run-schedule").onclick = async () => {
+  const r = await (await fetch("/api/schedule/run-now", { method: "POST" })).json();
+  alert(`Berhasil memulai ${r.started_jobs?.length || 0} job baru! Cek di Riwayat.`);
+  showSchedule();
+};
 const ttAnalyticsContentEl = document.getElementById("tiktok-analytics-content");
 const ttAnalyticsAccountEl = document.getElementById("tiktok-analytics-account");
 document.getElementById("nav-analytics").onclick = () => showAnalytics();
-analyticsAccountEl.onchange = () => showAnalytics();
+analyticsAccountEl.onchange = () => loadYouTubeAnalytics();
 ttAnalyticsAccountEl.onchange = () => loadTikTokAnalytics();
 
 let modules = [];
@@ -109,6 +117,10 @@ async function init() {
     const lastView = localStorage.getItem("vidforge_last_view");
     if (lastView === "history") {
       showHistory();
+    } else if (lastView === "analytics") {
+      showAnalytics();
+    } else if (lastView === "schedule") {
+      showSchedule();
     } else if (lastView && lastView.startsWith("module:")) {
       const mid = lastView.slice(7);
       selectModule(modules.some((m) => m.id === mid) ? mid : modules[0].id);
@@ -162,6 +174,7 @@ function selectModule(moduleId) {
   workspaceEl.classList.remove("hidden");
   historySectionEl.classList.add("hidden");
   analyticsSectionEl.classList.add("hidden");
+  scheduleSectionEl.classList.add("hidden");
 
   activeModule = modules.find((m) => m.id === moduleId);
   if (!activeModule) return;
@@ -173,9 +186,12 @@ function selectModule(moduleId) {
   moduleTitleEl.textContent = activeModule.name;
   moduleDescEl.textContent = "";
   btnUploadCookiesEl.classList.toggle("hidden", moduleId !== "live_clipper");
+  const mJob = jobsByModule[moduleId];
+  if (!formDraftsByModule[moduleId] && mJob?.data?.input_data) {
+    formDraftsByModule[moduleId] = { ...mJob.data.input_data };
+  }
   renderForm(activeModule.input_schema);
 
-  const mJob = jobsByModule[moduleId];
   const submitBtn = moduleFormEl.querySelector("button[type='submit']");
   if (mJob && mJob.data) {
     statusBoxEl.classList.remove("hidden");
@@ -392,16 +408,30 @@ function pollModuleJob(moduleId, jobId) {
       const job = await res.json();
       jobsByModule[moduleId].data = job;
 
-      if (activeModule && activeModule.id === moduleId) {
+      const onWorkspace = !workspaceEl.classList.contains("hidden");
+      if (onWorkspace && activeModule && activeModule.id === moduleId) {
         statusBoxEl.classList.remove("hidden");
         updateStatusUI(job);
+        const btn = moduleFormEl.querySelector("button[type='submit']");
+        if (job.status === "queued" || job.status === "running") {
+          if (btn) btn.disabled = true;
+          if (job.input_data) {
+            for (const [k, v] of Object.entries(job.input_data)) {
+              const el = moduleFormEl.elements[k];
+              if (el && !el.value && typeof v === "string") el.value = v;
+            }
+          }
+        }
+        if (job.status === "running" && job.result?.videos?.length) {
+          renderResults(job.result.videos, jobId);
+        }
       }
 
       if (job.status === "done" || job.status === "error") {
         clearInterval(timer);
         jobsByModule[moduleId].timer = null;
         saveActiveJobs();
-        if (activeModule && activeModule.id === moduleId) {
+        if (onWorkspace && activeModule && activeModule.id === moduleId) {
           const btn = moduleFormEl.querySelector("button[type='submit']");
           if (btn) btn.disabled = false;
           if (job.status === "done") renderResults(job.result?.videos || [], jobId);
@@ -418,6 +448,9 @@ function updateStatusUI(job) {
   statusBadgeEl.textContent = job.status;
   statusBadgeEl.className = `pill ${job.status}`;
   statusStageEl.textContent = job.stage || "";
+  const isLive = activeModule && activeModule.id === "live_clipper" && (job.status === "queued" || job.status === "running");
+  statusPercentEl.classList.toggle("hidden", isLive);
+  progressBarEl.parentElement.classList.toggle("hidden", isLive);
   statusPercentEl.textContent = `${job.progress ?? 0}%`;
   progressBarEl.style.width = `${job.progress ?? 0}%`;
 
@@ -441,11 +474,16 @@ function updateStatusUI(job) {
 }
 
 function renderResults(videos, jobId) {
-  resultsGridEl.innerHTML = "";
   if (!videos.length) {
+    resultsGridEl.innerHTML = "";
     btnDownloadZipEl.classList.add("hidden");
     return;
   }
+  if (resultsGridEl.dataset.jobId === String(jobId) && resultsGridEl.children.length === videos.length) {
+    return;
+  }
+  resultsGridEl.dataset.jobId = String(jobId || "");
+  resultsGridEl.innerHTML = "";
   const jid = jobId || (activeModule && jobsByModule[activeModule.id]?.jobId);
   if (jid) {
     btnDownloadZipEl.href = `/api/jobs/${jid}/download-zip`;
@@ -474,7 +512,7 @@ function renderResults(videos, jobId) {
                  <option value="akun2">Akun 2</option>
                  <option value="akun3">Akun 3</option>
                </select>
-               <button type="button" class="btn-download" style="flex:1;margin-top:0;background:#dc2626;color:#fff;border:none;cursor:pointer;" onclick="uploadShort('${jid}', '${escapeHtml(v.filename)}', '${escapeHtml(v.title || v.filename)}', '${escapeHtml((v.caption || '') + ' ' + (v.hashtags || ''))}', this)">Upload ke YouTube</button>
+               <button type="button" class="btn-download yt-upload-btn" style="flex:1;margin-top:0;background:#dc2626;color:#fff;border:none;cursor:pointer;">Upload ke YouTube</button>
              </div>`
           : "");
     const ttBtn = v.tiktok_uploaded
@@ -489,9 +527,13 @@ function renderResults(videos, jobId) {
                <button type="button" class="btn-download" style="flex:1;margin-top:0;background:#0f172a;color:#fff;border:1px solid var(--border);cursor:pointer;" onclick="uploadTikTok('${jid}', '${escapeHtml(v.filename)}', this)">Upload ke TikTok</button>
              </div>`
           : "");
+    const hookBadge = v.hook_score
+      ? `<span class="badge" style="align-self:flex-start;">Hook ${escapeHtml(v.hook_score)}/10</span>`
+      : "";
     card.innerHTML = `
       <video src="${v.url}" ${v.thumbnail_url ? `poster="${v.thumbnail_url}"` : ""} controls playsinline></video>
       <div class="video-meta">
+        ${hookBadge}
         <h4>${escapeHtml(v.title || v.filename)}</h4>
         <p>${escapeHtml(v.caption || "")}</p>
         <div class="hashtags">${escapeHtml(v.hashtags || "")}</div>
@@ -503,6 +545,17 @@ function renderResults(videos, jobId) {
       </div>
     `;
     resultsGridEl.appendChild(card);
+    const ytUploadBtn = card.querySelector(".yt-upload-btn");
+    if (ytUploadBtn) {
+      ytUploadBtn.onclick = () =>
+        uploadShort(
+          jid,
+          v.filename,
+          v.title || v.filename,
+          `${v.caption || ""} ${v.hashtags || ""}`.trim(),
+          ytUploadBtn
+        );
+    }
   });
   resultsSectionEl.classList.remove("hidden");
 }
@@ -549,6 +602,7 @@ async function showHistory() {
   workspaceEl.classList.add("hidden");
   resultsSectionEl.classList.add("hidden");
   analyticsSectionEl.classList.add("hidden");
+  scheduleSectionEl.classList.add("hidden");
   historySectionEl.classList.remove("hidden");
   document.querySelectorAll(".module-btn").forEach((b) => b.classList.remove("active"));
   document.getElementById("nav-history").classList.add("active");
@@ -713,13 +767,57 @@ async function showAnalytics() {
   workspaceEl.classList.add("hidden");
   resultsSectionEl.classList.add("hidden");
   historySectionEl.classList.add("hidden");
+  scheduleSectionEl.classList.add("hidden");
   analyticsSectionEl.classList.remove("hidden");
   document.querySelectorAll(".module-btn").forEach((b) => b.classList.remove("active"));
   document.getElementById("nav-analytics").classList.add("active");
 
+  loadConnectedAccounts();
+  loadYouTubeAnalytics();
+  loadTikTokAnalytics();
+}
+
+async function loadConnectedAccounts() {
+  const el = document.getElementById("connected-accounts-list");
+  if (!el) return;
+  const ytIcon = `<svg width="16" height="16" viewBox="0 0 24 24" fill="#f87171"><path d="M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.5 12 3.5 12 3.5s-7.5 0-9.4.6A3 3 0 0 0 .5 6.2 31.4 31.4 0 0 0 0 12a31.4 31.4 0 0 0 .5 5.8 3 3 0 0 0 2.1 2.1c1.9.6 9.4.6 9.4.6s7.5 0 9.4-.6a3 3 0 0 0 2.1-2.1A31.4 31.4 0 0 0 24 12a31.4 31.4 0 0 0-.5-5.8zM9.6 15.6V8.4l6.3 3.6-6.3 3.6z"/></svg>`;
+  const ttIcon = `<svg width="15" height="15" viewBox="0 0 24 24" fill="#38bdf8"><path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-2.88 2.5 2.89 2.89 0 0 1-2.89-2.89 2.89 2.89 0 0 1 2.89-2.89c.28 0 .54.04.79.1v-3.5a6.37 6.37 0 0 0-.79-.05A6.34 6.34 0 0 0 3.15 15a6.34 6.34 0 0 0 6.34 6.34 6.34 6.34 0 0 0 6.34-6.34V8.73a8.19 8.19 0 0 0 4.76 1.52v-3.4a4.85 4.85 0 0 1-1-.16z"/></svg>`;
+  try {
+    const data = await (await fetch("/api/accounts")).json();
+    const rowHtml = (icon, label, onclick) => `
+      <div class="status-box" style="margin-top:0;padding:8px 12px;display:flex;align-items:center;gap:10px;cursor:pointer;" onclick="${onclick}">
+        <span style="width:28px;height:28px;border-radius:50%;background:var(--surface);border:1px solid var(--border);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;">${icon}</span>
+        <strong style="flex:1;font-size:0.88rem;">${escapeHtml(label)}</strong>
+        <span style="font-size:0.78rem;color:var(--accent);font-weight:600;">● Connected</span>
+      </div>`;
+    const ytRows = (data.youtube || []).map((a) =>
+      rowHtml(ytIcon, a.label, `analyticsAccountEl.value='${escapeHtml(a.id)}';loadYouTubeAnalytics();`)
+    );
+    const ttRows = (data.tiktok || []).map((a) =>
+      rowHtml(ttIcon, a.label, `ttAnalyticsAccountEl.value='${escapeHtml(a.id)}';loadTikTokAnalytics();`)
+    );
+    el.innerHTML = `
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;">
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <span class="sidebar-label" style="margin:0 0 2px;">YOUTUBE</span>
+          <div style="display:flex;flex-direction:column;gap:6px;max-height:142px;overflow-y:auto;padding-right:4px;">
+            ${ytRows.length ? ytRows.join("") : '<span class="muted" style="margin:0;">Belum ada akun</span>'}
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <span class="sidebar-label" style="margin:0 0 2px;">TIKTOK</span>
+          <div style="display:flex;flex-direction:column;gap:6px;max-height:142px;overflow-y:auto;padding-right:4px;">
+            ${ttRows.length ? ttRows.join("") : '<span class="muted" style="margin:0;">Belum ada akun</span>'}
+          </div>
+        </div>
+      </div>
+    `;
+  } catch (_) {}
+}
+
+async function loadYouTubeAnalytics() {
   const acc = analyticsAccountEl.value || "akun1";
   analyticsContentEl.innerHTML = '<p class="muted">Memuat analitik...</p>';
-  loadTikTokAnalytics();
   try {
     const res = await fetch(`/api/youtube/analytics?account=${encodeURIComponent(acc)}`);
     const data = await res.json();
@@ -729,14 +827,17 @@ async function showAnalytics() {
       return;
     }
     const ch = data.channel;
-    const vids = [...(data.videos || [])].sort((a, b) => b.views - a.views).slice(0, 5);
+    const vids = [...(data.videos || [])].sort((a, b) => b.views - a.views);
+    const sumViews = vids.reduce((acc, v) => acc + (v.views || 0), 0);
+    const totalViews = Math.max(ch.views || 0, sumViews);
     let html = `
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;">
         <div class="status-box" style="margin-top:0;"><div class="muted" style="margin:0;">Channel</div><strong>${escapeHtml(ch.title)}</strong></div>
         <div class="status-box" style="margin-top:0;"><div class="muted" style="margin:0;">Subscriber</div><strong style="color:var(--accent);font-size:1.25rem;">${ch.subscribers.toLocaleString()}</strong></div>
-        <div class="status-box" style="margin-top:0;"><div class="muted" style="margin:0;">Total Views</div><strong style="color:var(--accent);font-size:1.25rem;">${ch.views.toLocaleString()}</strong></div>
+        <div class="status-box" style="margin-top:0;"><div class="muted" style="margin:0;">Total Views</div><strong style="color:var(--accent);font-size:1.25rem;">${totalViews.toLocaleString()}</strong></div>
         <div class="status-box" style="margin-top:0;"><div class="muted" style="margin:0;">Total Video</div><strong style="font-size:1.25rem;">${ch.videos_count.toLocaleString()}</strong></div>
       </div>
+      <div style="display:flex;flex-direction:column;gap:8px;max-height:225px;overflow-y:auto;padding-right:4px;">
     `;
     vids.forEach((v) => {
       html += `
@@ -751,6 +852,7 @@ async function showAnalytics() {
         </div>
       `;
     });
+    html += `</div>`;
     analyticsContentEl.innerHTML = html;
   } catch (err) {
     analyticsContentEl.innerHTML = `<pre class="error-text">${escapeHtml(err.message)}</pre>`;
@@ -775,12 +877,12 @@ async function loadTikTokAnalytics() {
       ttAnalyticsContentEl.innerHTML = `<p class="muted">Akun TikTok belum login.</p>`;
       return;
     }
-    const vids = [...(data.videos || [])].sort((a, b) => b.views - a.views).slice(0, 5);
+    const vids = [...(data.videos || [])].sort((a, b) => b.views - a.views);
     if (!vids.length) {
       ttAnalyticsContentEl.innerHTML = `<p class="muted">Belum ada video di akun ini.</p>`;
       return;
     }
-    let html = "";
+    let html = `<div style="display:flex;flex-direction:column;gap:8px;max-height:225px;overflow-y:auto;padding-right:4px;">`;
     vids.forEach((v) => {
       html += `
         <div class="status-box" style="margin-top:0;padding:10px 12px;">
@@ -794,10 +896,70 @@ async function loadTikTokAnalytics() {
         </div>
       `;
     });
+    html += `</div>`;
     ttAnalyticsContentEl.innerHTML = html;
   } catch (err) {
     ttAnalyticsContentEl.innerHTML = `<pre class="error-text">${escapeHtml(err.message)}</pre>`;
   }
+}
+
+async function showSchedule() {
+  localStorage.setItem("vidforge_last_view", "schedule");
+  workspaceEl.classList.add("hidden");
+  resultsSectionEl.classList.add("hidden");
+  historySectionEl.classList.add("hidden");
+  analyticsSectionEl.classList.add("hidden");
+  scheduleSectionEl.classList.remove("hidden");
+  document.querySelectorAll(".module-btn").forEach((b) => b.classList.remove("active"));
+  document.getElementById("nav-schedule").classList.add("active");
+
+  const cfg = await (await fetch("/api/schedule")).json();
+  const chLines = (cfg.channels || []).map((c) => `${c.handle} | ${c.layout} | ${c.num_clips} klip | ${c.duration}s`).join("\n");
+  scheduleContentEl.innerHTML = `
+    <div class="status-box" style="margin-top:0;display:flex;justify-content:space-between;align-items:center;">
+      <span>Status: <strong>${cfg.enabled ? "Aktif" : "Nonaktif"}</strong> (Terakhir jalan: ${cfg.last_run || "Belum pernah"})</span>
+      <button type="button" class="btn-icon" onclick="toggleSchedule(${!cfg.enabled})">${cfg.enabled ? "Matikan" : "Aktifkan"}</button>
+    </div>
+    <div class="field">
+      <label>Interval Cek (jam)</label>
+      <input id="sch-interval" type="number" min="1" max="24" value="${cfg.interval_hours || 6}" />
+    </div>
+    <div class="field">
+      <label>Daftar Channel (handle | layout | jumlah_klip | durasi)</label>
+      <textarea id="sch-channels" rows="5">${escapeHtml(chLines)}</textarea>
+    </div>
+    <button type="button" class="btn-primary" onclick="saveScheduleForm(${!!cfg.enabled})">Simpan Jadwal</button>
+  `;
+}
+
+async function toggleSchedule(enable) {
+  await fetch("/api/schedule", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: enable }),
+  });
+  showSchedule();
+}
+
+async function saveScheduleForm(enabled) {
+  const interval_hours = parseInt(document.getElementById("sch-interval").value || "6", 10);
+  const raw = document.getElementById("sch-channels").value.trim().split("\n");
+  const channels = raw.filter(Boolean).map((line) => {
+    const [handle, layout = "blur", clips = "3", dur = "40"] = line.split("|").map((s) => s.trim());
+    return {
+      handle,
+      layout,
+      num_clips: parseInt(clips, 10) || 3,
+      duration: parseInt(dur, 10) || 40,
+    };
+  });
+  await fetch("/api/schedule", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled, interval_hours, channels }),
+  });
+  alert("Jadwal disimpan!");
+  showSchedule();
 }
 
 init();

@@ -27,12 +27,12 @@ INPUT_SCHEMA = [
     },
     {
         "name": "watch_minutes",
-        "label": "Durasi Pantau (menit)",
+        "label": "Durasi Pantau (menit, 0 = nonstop)",
         "type": "number",
         "required": True,
-        "default": 5,
-        "min": 1,
-        "max": 60,
+        "default": 0,
+        "min": 0,
+        "max": 600,
     },
     {
         "name": "chunk_seconds",
@@ -42,15 +42,6 @@ INPUT_SCHEMA = [
         "default": 60,
         "min": 30,
         "max": 120,
-    },
-    {
-        "name": "max_clips",
-        "label": "Maksimal Klip",
-        "type": "number",
-        "required": True,
-        "default": 3,
-        "min": 1,
-        "max": 10,
     },
     {
         "name": "language",
@@ -73,17 +64,21 @@ INPUT_SCHEMA = [
         "options": [
             {"label": "Blur Background (Video Full)", "value": "blur"},
             {"label": "Hitam Atas-Bawah (Video Full)", "value": "pad"},
+            {"label": "Split Gaming (Atas Game, Bawah Facecam)", "value": "split_game"},
             {"label": "Crop Tengah", "value": "crop"},
         ],
     },
 ]
 
 
-def _get_live_stream_info(url: str) -> tuple[str, str, str]:
+def _get_live_stream_info(url: str) -> tuple[str, str | None, str, str]:
     import yt_dlp
 
     opts: dict[str, Any] = {
+        "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
         "nocheckcertificate": True,
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
         "quiet": True,
         "no_warnings": True,
     }
@@ -92,16 +87,20 @@ def _get_live_stream_info(url: str) -> tuple[str, str, str]:
         opts["cookiefile"] = str(cookie_file)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
-    stream_url = info.get("url")
-    if not stream_url and info.get("requested_formats"):
-        stream_url = info["requested_formats"][0].get("url")
-    if not stream_url and info.get("formats"):
-        stream_url = info["formats"][-1].get("url")
-    if not stream_url:
+    req = info.get("requested_formats")
+    if req and len(req) >= 2:
+        video_url = req[0].get("url")
+        audio_url = req[1].get("url")
+    else:
+        video_url = info.get("url")
+        audio_url = None
+        if not video_url and info.get("formats"):
+            video_url = info["formats"][-1].get("url")
+    if not video_url:
         raise RuntimeError("Gagal mengambil stream URL dari livestream.")
     title = str(info.get("title") or "Live Stream").strip()
     uploader = str(info.get("uploader") or "").strip()
-    return stream_url, title, uploader
+    return video_url, audio_url, title, uploader
 
 
 def _transcribe_chunk(
@@ -116,14 +115,13 @@ def _transcribe_chunk(
                 ["-i", str(chunk_path), "-vn", "-ar", "16000", "-ac", "1", "-b:a", "32k", str(mp3)]
             )
             with mp3.open("rb") as f:
-                form: list[tuple[str, str]] = [
-                    ("model", "whisper-large-v3-turbo"),
-                    ("response_format", "verbose_json"),
-                    ("timestamp_granularities[]", "word"),
-                    ("timestamp_granularities[]", "segment"),
-                ]
+                form: dict[str, Any] = {
+                    "model": "whisper-large-v3-turbo",
+                    "response_format": "verbose_json",
+                    "timestamp_granularities[]": ["word", "segment"],
+                }
                 if language != "auto":
-                    form.append(("language", language))
+                    form["language"] = language
                 resp = httpx.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {settings.groq_api_key}"},
@@ -178,8 +176,9 @@ def _transcribe_chunk(
 def _pick_best_moment(sentences: list[dict[str, Any]], chunk_dur: float) -> dict[str, Any]:
     lines = [f"[{s['start']:.2f} - {s['end']:.2f}] {s['text']}" for s in sentences]
     prompt = (
-        "Nilai potensi FYP potongan livestream berikut (1-10) dan pilih 1 momen terbaik (15-45 detik).\n"
-        'Kembalikan HANYA JSON objek: {"hook_score": 8, "start": 0.0, "end": 30.0, "title": "...", "caption": "...", "hashtags": "#fyp #shorts #live"}\n\n'
+        "Nilai potensi FYP potongan livestream gaming/hiburan berikut (1-10) dan pilih 1 momen terbaik (15-45 detik).\n"
+        "Fokus pada momen: lucu, ngakak, kaget/jumpscare, menegangkan/clutch, fail kocak, atau reaksi spontan streamer.\n"
+        'Kembalikan HANYA JSON objek: {"hook_score": 9, "start": 0.0, "end": 30.0, "title": "...", "caption": "...", "hashtags": "#fyp #shorts #gaming"}\n\n'
         + "\n".join(lines)
     )
     raw = get_llm_client().generate(prompt, system="Kamu adalah editor live clipper profesional.")
@@ -227,32 +226,56 @@ def _render_live_clip(
         ass_escaped = ass_path.as_posix().replace(":", "\\:")
 
     dur = max(1.0, end - start)
-    if layout == "blur":
-        vf = (
-            "[0:v]scale=270:480:force_original_aspect_ratio=increase,"
-            "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
-            "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg];"
-            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,ass='{ass_escaped}'[vout]"
+    raw_cut = output_path.with_name(f"_cut_{output_path.stem}.mp4")
+    try:
+        ffmpeg_helper.run(
+            [
+                "-i", str(chunk_path),
+                "-ss", f"{start:.3f}", "-t", f"{dur:.3f}",
+                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                str(raw_cut),
+            ]
         )
-        fargs = ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0?"]
-    elif layout == "pad":
-        fargs = [
-            "-vf",
-            f"scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,ass='{ass_escaped}'",
-        ]
-    else:
-        fargs = ["-vf", f"crop=ih*9/16:ih,scale=1080:1920,ass='{ass_escaped}'"]
 
-    ffmpeg_helper.run(
-        [
-            "-ss", f"{start:.3f}", "-t", f"{dur:.3f}", "-i", str(chunk_path),
-            *fargs,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
-            str(output_path),
-        ],
-        on_progress=on_progress,
-    )
+        if layout == "blur":
+            vf = (
+                "[0:v]setpts=PTS-STARTPTS,scale=270:480:force_original_aspect_ratio=increase,"
+                "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
+                "[0:v]setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,ass='{ass_escaped}'[vout]"
+            )
+            fargs = ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0?"]
+        elif layout == "split_game":
+            vf = (
+                "[0:v]setpts=PTS-STARTPTS,scale=270:480:force_original_aspect_ratio=increase,"
+                "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
+                "[0:v]setpts=PTS-STARTPTS,crop=iw*0.75:ih:iw*0.125:0,"
+                "scale=1080:1160:force_original_aspect_ratio=increase,crop=1080:1160,setsar=1[top];"
+                "[0:v]setpts=PTS-STARTPTS,crop=iw*0.34:ih*0.44:iw*0.66:ih*0.54,"
+                "scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640,setsar=1[bot];"
+                f"[bg][top]overlay=0:40[tmp];[tmp][bot]overlay=0:1200,ass='{ass_escaped}'[vout]"
+            )
+            fargs = ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0?"]
+        elif layout == "pad":
+            fargs = [
+                "-vf",
+                f"setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,ass='{ass_escaped}'",
+            ]
+        else:
+            fargs = ["-vf", f"setpts=PTS-STARTPTS,crop=ih*9/16:ih,scale=1080:1920,ass='{ass_escaped}'"]
+
+        ffmpeg_helper.run(
+            [
+                "-i", str(raw_cut),
+                *fargs,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+                str(output_path),
+            ],
+            on_progress=on_progress,
+        )
+    finally:
+        raw_cut.unlink(missing_ok=True)
 
 
 def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
@@ -260,43 +283,46 @@ def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
     if not url:
         raise ValueError("Link Live YouTube wajib diisi.")
 
-    watch_minutes = int(input_data.get("watch_minutes") or 5)
+    watch_minutes = int(input_data.get("watch_minutes") or 0)
     chunk_seconds = int(input_data.get("chunk_seconds") or 60)
-    max_clips = int(input_data.get("max_clips") or 3)
     language = str(input_data.get("language") or "id")
     layout = str(input_data.get("layout") or "blur")
 
     job.update(5, "Mengambil stream URL livestream...")
-    stream_url, yt_title, yt_uploader = _get_live_stream_info(url)
+    video_url, audio_url, yt_title, yt_uploader = _get_live_stream_info(url)
     job.input_data["source_title"] = f"{yt_title} — {yt_uploader}" if yt_uploader else yt_title
     job._persist()
 
-    total_chunks = max(1, (watch_minutes * 60) // chunk_seconds)
+    total_chunks = (watch_minutes * 60) // chunk_seconds if watch_minutes > 0 else 999999
     videos: list[dict[str, Any]] = []
 
     for idx in range(total_chunks):
-        if len(videos) >= max_clips:
-            break
-        pct = 10 + int((idx / total_chunks) * 85)
-        job.update(pct, f"Merekam segmen live {idx + 1}/{total_chunks} ({chunk_seconds}s)...")
+        pct = 10 if watch_minutes <= 0 else 10 + int((idx / total_chunks) * 85)
+        label_tot = "∞" if watch_minutes <= 0 else str(total_chunks)
+        job.update(pct, f"Merekam segmen live {idx + 1}/{label_tot} ({chunk_seconds}s)...")
 
         chunk_path = job.output_dir / f"_live_chunk_{idx + 1}.mp4"
         try:
-            ffmpeg_helper.run(
-                ["-i", stream_url, "-t", str(chunk_seconds), "-c", "copy", str(chunk_path)]
-            )
+            rec_args = ["-i", video_url]
+            if audio_url:
+                rec_args.extend(["-i", audio_url, "-map", "0:v:0", "-map", "1:a:0"])
+            rec_args.extend(["-t", str(chunk_seconds), "-c", "copy", str(chunk_path)])
+            ffmpeg_helper.run(rec_args)
             job.update(pct + 5, f"Mentranskrip & memilih momen segmen {idx + 1}...")
             sentences, words = _transcribe_chunk(chunk_path, job.output_dir, language)
             if not sentences:
                 continue
 
             moment = _pick_best_moment(sentences, float(chunk_seconds))
-            if moment.get("hook_score", 0) < 8:
-                job.log(f"Segmen {idx + 1} dilewati (skor {moment.get('hook_score', 0)}/10 < 8)")
+            if moment.get("hook_score", 0) < 7:
+                job.log(f"Segmen {idx + 1} dilewati (skor {moment.get('hook_score', 0)}/10 < 7)")
                 continue
             clip_idx = len(videos) + 1
             ass_path = job.output_dir / f"live_{clip_idx}.ass"
             write_word_ass_subtitles(words, moment["start"], moment["end"], ass_path)
+            if layout == "split_game":
+                ass_txt = ass_path.read_text(encoding="utf-8").replace(",220,1\n", ",640,1\n")
+                ass_path.write_text(ass_txt, encoding="utf-8")
 
             out_name = f"live_clip_{clip_idx}.mp4"
             _render_live_clip(
@@ -305,15 +331,30 @@ def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
             )
             ass_path.unlink(missing_ok=True)
 
+            creator_tag = (
+                "#" + re.sub(r"[^a-zA-Z0-9]", "", yt_uploader.lower())
+                if yt_uploader
+                else ""
+            )
+            caption_txt = moment["caption"].strip()
+            if yt_uploader and yt_uploader.lower() not in caption_txt.lower():
+                caption_txt = f"{caption_txt} (Source: {yt_uploader})".strip()
+            hashtags_txt = moment["hashtags"]
+            if creator_tag and creator_tag not in hashtags_txt.lower():
+                hashtags_txt = f"{hashtags_txt} {creator_tag}".strip()
+
             videos.append(
                 {
                     "filename": out_name,
                     "url": f"/outputs/{job.id}/{out_name}",
-                    "title": moment["title"],
-                    "caption": moment["caption"],
-                    "hashtags": moment["hashtags"],
+                    "title": moment["title"].strip(),
+                    "hook_score": moment.get("hook_score"),
+                    "caption": caption_txt,
+                    "hashtags": " ".join(dict.fromkeys(hashtags_txt.split())),
                 }
             )
+            job.result = {"videos": list(videos)}
+            job._persist()
         finally:
             chunk_path.unlink(missing_ok=True)
 

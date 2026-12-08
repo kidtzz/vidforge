@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from core.caption_helper import write_word_ass_subtitles
-from core.config import BASE_DIR, settings
+from core.config import BASE_DIR, CREDENTIALS_DIR, settings
 from core.ffmpeg_helper import ffmpeg_helper
 from core.job_queue import Job
 from core.llm_helper import get_llm_client
@@ -67,6 +67,7 @@ INPUT_SCHEMA = [
         "options": [
             {"label": "Blur Background (Video Full)", "value": "blur"},
             {"label": "Hitam Atas-Bawah (Video Full)", "value": "pad"},
+            {"label": "Split Gaming (Atas Game, Bawah Facecam)", "value": "split_game"},
             {"label": "Crop Tengah", "value": "crop"},
         ],
     },
@@ -197,14 +198,17 @@ def _get_stream_urls(url: str) -> tuple[str, str | None, float, str, str]:
     """Extract direct video/audio stream URLs without downloading the full video."""
     import yt_dlp
 
-    opts = {
-        "format": (
-            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-            "best[height<=1080][ext=mp4]/best[height<=1080]"
-        ),
+    opts: dict[str, Any] = {
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
         "quiet": True,
         "no_warnings": True,
     }
+    cookie_file = CREDENTIALS_DIR / "cookies_youtube.txt"
+    if not cookie_file.exists():
+        cookie_file = CREDENTIALS_DIR / "cookies.txt"
+    if cookie_file.exists():
+        opts["cookiefile"] = str(cookie_file)
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
 
@@ -238,12 +242,19 @@ def _transcribe_from_stream(
     from faster_whisper import WhisperModel
 
     raw_audio_tmpl = str(output_dir / "temp_raw_audio.%(ext)s")
-    dl_opts = {
+    dl_opts: dict[str, Any] = {
         "format": "bestaudio/best",
         "outtmpl": raw_audio_tmpl,
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
         "quiet": True,
         "no_warnings": True,
     }
+    cookie_file = CREDENTIALS_DIR / "cookies_youtube.txt"
+    if not cookie_file.exists():
+        cookie_file = CREDENTIALS_DIR / "cookies.txt"
+    if cookie_file.exists():
+        dl_opts["cookiefile"] = str(cookie_file)
     with yt_dlp.YoutubeDL(dl_opts) as ydl:
         ydl.download([url])
 
@@ -276,14 +287,13 @@ def _transcribe_from_stream(
 
         try:
             with audio_mp3.open("rb") as f:
-                data_form: list[tuple[str, str]] = [
-                    ("model", "whisper-large-v3-turbo"),
-                    ("response_format", "verbose_json"),
-                    ("timestamp_granularities[]", "word"),
-                    ("timestamp_granularities[]", "segment"),
-                ]
+                data_form: dict[str, Any] = {
+                    "model": "whisper-large-v3-turbo",
+                    "response_format": "verbose_json",
+                    "timestamp_granularities[]": ["word", "segment"],
+                }
                 if language != "auto":
-                    data_form.append(("language", language))
+                    data_form["language"] = language
                 resp = httpx.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {settings.groq_api_key}"},
@@ -424,6 +434,7 @@ def _select_segments(
     num_clips: int,
     target_duration: float,
     video_duration: float,
+    language: str = "id",
 ) -> list[dict[str, Any]]:
     """Ask LLM for best non-overlapping segments, with safe fallback."""
     transcript_lines = [
@@ -443,10 +454,11 @@ def _select_segments(
         "(misal 15-75 detik) agar cerita/kalimat selesai tuntas dan tidak terpotong aneh.\n"
         "Kriteria FYP:\n"
         "- 3 detik pertama harus langsung berupa hook kuat (pernyataan mengejutkan, debat, emosi, atau punchline).\n"
+        "- Sebar pilihan klip secara merata dari AWAL, TENGAH, hingga AKHIR video (JANGAN hanya mengambil dari menit-menit awal).\n"
         "- Satu klip harus berupa satu ide/cerita utuh (tidak terpotong di tengah kalimat).\n"
         "- Segmen TIDAK boleh saling tumpang tindih.\n"
         "- Buat 'title' singkat yang memancing rasa penasaran, 'caption' yang mengajak penonton berkomentar, "
-        "dan 'hashtags' relevan (#fyp #shorts + topik).\n"
+        f"dan 'hashtags' relevan (#fyp #shorts + topik). WAJIB gunakan bahasa '{language}' untuk title dan caption.\n"
         "- Kembalikan HANYA JSON array valid:\n"
         '[{"start": 0.0, "end": 30.0, "hook_score": 9, "title": "...", '
         '"caption": "...", "hashtags": "#fyp #shorts #tag1 #tag2"}]\n\n'
@@ -474,11 +486,20 @@ def _select_segments(
     for item in sorted(parsed, key=lambda x: float(x.get("start", 0))):
         start = max(last_end, float(item.get("start", 0)))
         end = min(video_duration, float(item.get("end", start + target_duration)))
-        # Snap end to nearest sentence end so clip never cuts mid-sentence
+        # Snap start and end to nearest sentence boundaries
         if sentences:
+            nearest_start = min(sentences, key=lambda s: abs(s["start"] - start))
+            if nearest_start["start"] >= last_end and nearest_start["start"] < end - 5.0:
+                start = nearest_start["start"]
             nearest_end = min(sentences, key=lambda s: abs(s["end"] - end))
             if nearest_end["end"] > start + 5.0:
                 end = min(video_duration, nearest_end["end"])
+            min_dur = max(15.0, target_duration * 0.75)
+            if end - start < min_dur:
+                for s in sentences:
+                    if s["end"] >= start + min_dur:
+                        end = min(video_duration, s["end"])
+                        break
         if end - start < 3.0:
             continue
         cleaned.append(
@@ -609,16 +630,24 @@ def _render_clip(
         dl_opts = {
             "format": (
                 "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/"
-                "best[height<=1080][ext=mp4]/best[height<=1080]"
+                "best[height<=1080][ext=mp4]/best[height<=1080]/"
+                "bestvideo[height<=1080]+bestaudio/best"
             ),
             "merge_output_format": "mp4",
             "outtmpl": str(raw_clip),
             "download_ranges": yt_dlp.utils.download_range_func(None, [(start, end)]),
             "force_keyframes_at_cuts": True,
             "ffmpeg_location": ffmpeg_exe,
+            "js_runtimes": {"node": {}},
+            "remote_components": ["ejs:github"],
             "quiet": True,
             "no_warnings": True,
         }
+        cookie_file = CREDENTIALS_DIR / "cookies_youtube.txt"
+        if not cookie_file.exists():
+            cookie_file = CREDENTIALS_DIR / "cookies.txt"
+        if cookie_file.exists():
+            dl_opts["cookiefile"] = str(cookie_file)
         with yt_dlp.YoutubeDL(dl_opts) as ydl:
             ydl.download([youtube_url])
 
@@ -631,13 +660,13 @@ def _render_clip(
                     ["-i", str(raw_clip), "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", str(clip_wav)]
                 )
                 with clip_wav.open("rb") as f:
-                    groq_data = [
-                        ("model", "whisper-large-v3-turbo"),
-                        ("response_format", "verbose_json"),
-                        ("timestamp_granularities[]", "word"),
-                    ]
+                    groq_data: dict[str, Any] = {
+                        "model": "whisper-large-v3-turbo",
+                        "response_format": "verbose_json",
+                        "timestamp_granularities[]": "word",
+                    }
                     if language != "auto":
-                        groq_data.append(("language", language))
+                        groq_data["language"] = language
                     resp = httpx.post(
                         "https://api.groq.com/openai/v1/audio/transcriptions",
                         headers={"Authorization": f"Bearer {settings.groq_api_key}"},
@@ -653,6 +682,9 @@ def _render_clip(
                     ]
                     if cw:
                         write_word_ass_subtitles(cw, 0.0, duration, ass_path)
+                        if layout == "split_game":
+                            ass_txt = ass_path.read_text(encoding="utf-8").replace(",220,1\n", ",640,1\n")
+                            ass_path.write_text(ass_txt, encoding="utf-8")
                         if on_progress:
                             on_progress(f"Groq sync OK: {len(cw)} kata")
                 elif on_progress:
@@ -668,6 +700,17 @@ def _render_clip(
                 "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
                 "[0:v]setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg];"
                 f"[bg][fg]overlay=(W-w)/2:(H-h)/2,ass='{ass_escaped}'{hook_filter}[vout]"
+            )
+            filter_args = ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0?"]
+        elif layout == "split_game":
+            vf = (
+                "[0:v]setpts=PTS-STARTPTS,scale=270:480:force_original_aspect_ratio=increase,"
+                "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
+                "[0:v]setpts=PTS-STARTPTS,crop=iw*0.75:ih:iw*0.125:0,"
+                "scale=1080:1160:force_original_aspect_ratio=increase,crop=1080:1160,setsar=1[top];"
+                "[0:v]setpts=PTS-STARTPTS,crop=iw*0.34:ih*0.44:iw*0.66:ih*0.54,"
+                "scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640,setsar=1[bot];"
+                f"[bg][top]overlay=0:40[tmp];[tmp][bot]overlay=0:1200,ass='{ass_escaped}'{hook_filter}[vout]"
             )
             filter_args = ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0?"]
         elif layout == "pad":
@@ -781,6 +824,7 @@ def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
                     "filename": clip_filename,
                     "url": f"/outputs/{job.id}/{clip_filename}",
                     "title": seg["title"].strip(),
+                    "hook_score": seg.get("hook_score"),
                     "caption": caption_txt.strip(),
                     "hashtags": " ".join(dict.fromkeys(hashtags_txt.split())),
                 }

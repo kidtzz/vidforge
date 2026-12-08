@@ -18,8 +18,10 @@ from pydantic import BaseModel
 from core.config import BASE_DIR, CREDENTIALS_DIR, settings
 from core.job_queue import job_queue
 from core.module_loader import load_modules
+from core.scheduler import auto_scheduler
 
 app = FastAPI(title="VidForge", version="0.1.0")
+auto_scheduler.start()
 
 MODULES = load_modules()
 
@@ -225,6 +227,58 @@ def upload_to_youtube(payload: YouTubeUploadRequest) -> dict[str, Any]:
         return res
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/schedule")
+def get_schedule() -> dict[str, Any]:
+    return auto_scheduler.load_config()
+
+
+@app.post("/api/schedule")
+def save_schedule(payload: dict[str, Any]) -> dict[str, Any]:
+    cfg = auto_scheduler.load_config()
+    cfg["enabled"] = bool(payload.get("enabled", cfg.get("enabled", False)))
+    cfg["interval_hours"] = int(payload.get("interval_hours", cfg.get("interval_hours", 6)))
+    if "channels" in payload:
+        cfg["channels"] = payload["channels"]
+    auto_scheduler.save_config(cfg)
+    return cfg
+
+
+@app.post("/api/schedule/run-now")
+def run_schedule_now() -> dict[str, Any]:
+    jobs = auto_scheduler.run_once()
+    return {"started_jobs": jobs}
+
+
+@app.get("/api/accounts")
+def list_connected_accounts() -> dict[str, list[dict[str, str]]]:
+    yt, tt = [], []
+    for acc in ("akun1", "akun2", "akun3"):
+        yt_tok = CREDENTIALS_DIR / (
+            "youtube_token.json" if acc == "akun1" else f"youtube_token_{acc}.json"
+        )
+        if not yt_tok.exists():
+            yt_tok = CREDENTIALS_DIR / f"youtube_token_{acc}.json"
+        if yt_tok.exists():
+            label = acc
+            try:
+                from google.oauth2.credentials import Credentials
+                from googleapiclient.discovery import build
+
+                creds = Credentials.from_authorized_user_file(str(yt_tok))
+                if creds and creds.valid:
+                    ch = build("youtube", "v3", credentials=creds).channels().list(part="snippet", mine=True).execute()
+                    if ch.get("items"):
+                        label = f"{acc} ({ch['items'][0]['snippet']['title']})"
+            except Exception:
+                pass
+            yt.append({"id": acc, "label": label})
+
+        tt_tok = CREDENTIALS_DIR / f"tiktok_token_{acc}.json"
+        if tt_tok.exists() or (acc == "akun1" and (CREDENTIALS_DIR / "tiktok_token.json").exists()):
+            tt.append({"id": acc, "label": acc})
+    return {"youtube": yt, "tiktok": tt}
 
 
 @app.get("/api/youtube/analytics")

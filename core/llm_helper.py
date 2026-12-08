@@ -68,6 +68,8 @@ class GeminiLLMClient(LLMClient):
         self.model = model
 
     def generate(self, prompt: str, system: str = "") -> str:
+        import time
+
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.model}:generateContent?key={self.api_key}"
@@ -75,10 +77,25 @@ class GeminiLLMClient(LLMClient):
         body: dict = {"contents": [{"parts": [{"text": prompt}]}]}
         if system:
             body["systemInstruction"] = {"parts": [{"text": system}]}
-        resp = httpx.post(url, json=body, timeout=60.0)
-        if resp.is_error:
-            raise RuntimeError(f"Gemini error {resp.status_code}: {resp.text}")
-        return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+        last_err = ""
+        for attempt in range(3):
+            resp = httpx.post(url, json=body, timeout=60.0)
+            if not resp.is_error:
+                return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+            last_err = f"Gemini error {resp.status_code}: {resp.text}"
+            if resp.status_code in (429, 503) and attempt < 2:
+                time.sleep(3)
+                continue
+            break
+
+        if settings.groq_api_key:
+            return OpenAICompatibleLLMClient(
+                api_key=settings.groq_api_key,
+                base_url="https://api.groq.com/openai/v1",
+                model="llama-3.3-70b-versatile",
+            ).generate(prompt, system)
+        raise RuntimeError(last_err)
 
 
 class ClaudeLLMClient(LLMClient):

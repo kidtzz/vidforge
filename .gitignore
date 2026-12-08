@@ -1,5 +1,6 @@
 .env
 credentials/
+schedules.json
 client_secrets.json
 youtube_token*.json
 tiktok_token*.json

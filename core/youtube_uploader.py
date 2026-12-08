@@ -43,7 +43,10 @@ def upload_short(
 
     creds = None
     if token_file.exists():
-        creds = Credentials.from_authorized_user_file(str(token_file), SCOPES)
+        try:
+            creds = Credentials.from_authorized_user_file(str(token_file), SCOPES)
+        except Exception:
+            creds = None
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
@@ -52,7 +55,7 @@ def upload_short(
             flow = InstalledAppFlow.from_client_secrets_file(
                 str(CLIENT_SECRETS_FILE), SCOPES
             )
-            creds = flow.run_local_server(port=8080)
+            creds = flow.run_local_server(port=8080, prompt="consent")
         token_file.write_text(creds.to_json(), encoding="utf-8")
 
     youtube = build("youtube", "v3", credentials=creds)
@@ -92,20 +95,23 @@ def get_youtube_analytics(account: str = "akun1") -> dict[str, Any]:
 
     creds = None
     if token_file.exists():
-        creds = Credentials.from_authorized_user_file(str(token_file))
+        try:
+            creds = Credentials.from_authorized_user_file(str(token_file))
+        except Exception:
+            creds = None
 
     if not creds or not creds.has_scopes(SCOPES):
         flow = InstalledAppFlow.from_client_secrets_file(
             str(CLIENT_SECRETS_FILE), SCOPES
         )
-        creds = flow.run_local_server(port=8080)
+        creds = flow.run_local_server(port=8080, prompt="consent")
         token_file.write_text(creds.to_json(), encoding="utf-8")
     elif not creds.valid and creds.expired and creds.refresh_token:
         creds.refresh(Request())
         token_file.write_text(creds.to_json(), encoding="utf-8")
 
     youtube = build("youtube", "v3", credentials=creds)
-    ch_resp = youtube.channels().list(part="snippet,statistics", mine=True).execute()
+    ch_resp = youtube.channels().list(part="snippet,statistics,contentDetails", mine=True).execute()
     items = ch_resp.get("items", [])
     if not items:
         return {"channel": None, "videos": []}
@@ -119,12 +125,19 @@ def get_youtube_analytics(account: str = "akun1") -> dict[str, Any]:
         "videos_count": int(ch_stats.get("videoCount", 0)),
     }
 
-    search_resp = (
-        youtube.search()
-        .list(part="id", forMine=True, type="video", order="date", maxResults=15)
-        .execute()
+    uploads_id = (
+        ch.get("contentDetails", {})
+        .get("relatedPlaylists", {})
+        .get("uploads")
     )
-    vid_ids = [it["id"]["videoId"] for it in search_resp.get("items", [])]
+    vid_ids: list[str] = []
+    if uploads_id:
+        pl_resp = (
+            youtube.playlistItems()
+            .list(part="contentDetails", playlistId=uploads_id, maxResults=15)
+            .execute()
+        )
+        vid_ids = [it["contentDetails"]["videoId"] for it in pl_resp.get("items", [])]
     videos_out: list[dict[str, Any]] = []
     if vid_ids:
         v_resp = (
