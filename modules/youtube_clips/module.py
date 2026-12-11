@@ -273,6 +273,8 @@ def _transcribe_from_stream(
                     "-i",
                     str(raw_audio),
                     "-vn",
+                    "-af",
+                    "highpass=f=200,lowpass=f=3200,afftdn=nf=-25",
                     "-ar",
                     "16000",
                     "-ac",
@@ -286,33 +288,60 @@ def _transcribe_from_stream(
             raw_audio.unlink(missing_ok=True)
 
         try:
-            with audio_mp3.open("rb") as f:
-                data_form: dict[str, Any] = {
-                    "model": "whisper-large-v3-turbo",
-                    "response_format": "verbose_json",
-                    "timestamp_granularities[]": ["word", "segment"],
-                }
-                if language != "auto":
-                    data_form["language"] = language
-                resp = httpx.post(
-                    "https://api.groq.com/openai/v1/audio/transcriptions",
-                    headers={"Authorization": f"Bearer {settings.groq_api_key}"},
-                    data=data_form,
-                    files={"file": ("audio.mp3", f, "audio/mpeg")},
-                    timeout=120.0,
+            max_bytes = 20 * 1024 * 1024
+            if audio_mp3.stat().st_size > max_bytes:
+                chunk_pattern = output_dir / f"{audio_mp3.stem}_part_%03d.mp3"
+                ffmpeg_helper.run(
+                    [
+                        "-i", str(audio_mp3),
+                        "-f", "segment",
+                        "-segment_time", "1200",
+                        "-c", "copy",
+                        str(chunk_pattern),
+                    ]
                 )
-            resp.raise_for_status()
-            gdata = resp.json()
-            sentences = [
-                {"start": float(s["start"]), "end": float(s["end"]), "text": s["text"].strip()}
-                for s in gdata.get("segments", [])
-                if s.get("text", "").strip()
-            ]
-            words = [
-                {"word": w["word"].strip(), "start": float(w["start"]), "end": float(w["end"])}
-                for w in gdata.get("words", [])
-                if w.get("word", "").strip()
-            ]
+                part_files = sorted(output_dir.glob(f"{audio_mp3.stem}_part_*.mp3"))
+            else:
+                part_files = [audio_mp3]
+
+            sentences = []
+            words = []
+            offset_sec = 0.0
+            for idx_p, part_path in enumerate(part_files):
+                with part_path.open("rb") as f:
+                    data_form: dict[str, Any] = {
+                        "model": "whisper-large-v3-turbo",
+                        "response_format": "verbose_json",
+                        "timestamp_granularities[]": ["word", "segment"],
+                    }
+                    if language != "auto":
+                        data_form["language"] = language
+                    resp = httpx.post(
+                        "https://api.groq.com/openai/v1/audio/transcriptions",
+                        headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+                        data=data_form,
+                        files={"file": (part_path.name, f, "audio/mpeg")},
+                        timeout=180.0,
+                    )
+                resp.raise_for_status()
+                gdata = resp.json()
+                for s in gdata.get("segments", []):
+                    if s.get("text", "").strip():
+                        sentences.append({
+                            "start": float(s["start"]) + offset_sec,
+                            "end": float(s["end"]) + offset_sec,
+                            "text": s["text"].strip(),
+                        })
+                for w in gdata.get("words", []):
+                    if w.get("word", "").strip():
+                        words.append({
+                            "word": w["word"].strip(),
+                            "start": float(w["start"]) + offset_sec,
+                            "end": float(w["end"]) + offset_sec,
+                        })
+                offset_sec += float(gdata.get("duration") or 1200.0)
+                if part_path != audio_mp3:
+                    part_path.unlink(missing_ok=True)
             if not sentences:
                 raise RuntimeError("Transkrip Groq kosong.")
             return sentences, words, audio_mp3
@@ -448,12 +477,14 @@ def _select_segments(
         full_transcript = "\n".join(transcript_lines)
 
     prompt = (
-        f"Analisa SELURUH transkrip video berikut dari awal sampai akhir, beri rating hook/FYP (1-10) "
-        f"pada tiap bagian, lalu pilih {num_clips} momen dengan rating TERTINGGI.\n"
+        f"Analisa SELURUH transkrip video berikut dari awal sampai akhir. Pertama, pahami topik/genre utama video "
+        f"(misal: edukasi, finansial/investasi, gaming, komedi, podcast, teknologi, dll), lalu beri rating hook/FYP (1-10) "
+        f"pada tiap bagian dan pilih {num_clips} klip TERBAIK dengan potensi FYP & views TERTINGGI sesuai genre-nya.\n"
         f"Durasi target sekitar {int(target_duration)} detik hanya patokan — boleh lebih pendek atau lebih panjang "
-        "(misal 15-75 detik) agar cerita/kalimat selesai tuntas dan tidak terpotong aneh.\n"
-        "Kriteria FYP:\n"
-        "- 3 detik pertama harus langsung berupa hook kuat (pernyataan mengejutkan, debat, emosi, atau punchline).\n"
+        "(misal 15-75 detik) agar cerita/penjelasan selesai tuntas dan tidak terpotong aneh.\n"
+        "Kriteria Pemilihan Klip Terbaik & FYP:\n"
+        "- Sesuaikan dengan genre: jika Edukasi ambil insight/fakta paling daging & praktis; jika Finansial ambil strategi/analisis paling tajam & berani; jika Gaming ambil momen paling seru, clutch, atau lucu; jika Podcast/Talkshow ambil opini kuat, debat, atau cerita paling menarik.\n"
+        "- 3 detik pertama WAJIB langsung berupa hook kuat yang menahan penonton (pernyataan mengejutkan, pertanyaan tajam, emosi, atau aksi seru) — hindari basa-basi.\n"
         "- Sebar pilihan klip secara merata dari AWAL, TENGAH, hingga AKHIR video (JANGAN hanya mengambil dari menit-menit awal).\n"
         "- Satu klip harus berupa satu ide/cerita utuh (tidak terpotong di tengah kalimat).\n"
         "- Segmen TIDAK boleh saling tumpang tindih.\n"
@@ -699,9 +730,10 @@ def _render_clip(
                 "[0:v]setpts=PTS-STARTPTS,scale=270:480:force_original_aspect_ratio=increase,"
                 "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
                 "[0:v]setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg];"
-                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,ass='{ass_escaped}'{hook_filter}[vout]"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,ass='{ass_escaped}'{hook_filter}[vout];"
+                "[0:a:0]asetpts=PTS-STARTPTS[aout]"
             )
-            filter_args = ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0?"]
+            filter_args = ["-filter_complex", vf, "-map", "[vout]", "-map", "[aout]"]
         elif layout == "split_game":
             vf = (
                 "[0:v]setpts=PTS-STARTPTS,scale=270:480:force_original_aspect_ratio=increase,"
@@ -710,19 +742,20 @@ def _render_clip(
                 "scale=1080:1160:force_original_aspect_ratio=increase,crop=1080:1160,setsar=1[top];"
                 "[0:v]setpts=PTS-STARTPTS,crop=iw*0.34:ih*0.44:iw*0.66:ih*0.54,"
                 "scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640,setsar=1[bot];"
-                f"[bg][top]overlay=0:40[tmp];[tmp][bot]overlay=0:1200,ass='{ass_escaped}'{hook_filter}[vout]"
+                f"[bg][top]overlay=0:40[tmp];[tmp][bot]overlay=0:1200,ass='{ass_escaped}'{hook_filter}[vout];"
+                "[0:a:0]asetpts=PTS-STARTPTS[aout]"
             )
-            filter_args = ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0?"]
+            filter_args = ["-filter_complex", vf, "-map", "[vout]", "-map", "[aout]"]
         elif layout == "pad":
             vf = (
                 "setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease,"
                 "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,"
                 f"ass='{ass_escaped}'{hook_filter}"
             )
-            filter_args = ["-vf", vf]
+            filter_args = ["-vf", vf, "-af", "asetpts=PTS-STARTPTS"]
         else:
             vf = f"setpts=PTS-STARTPTS,crop=ih*9/16:ih,scale=1080:1920,ass='{ass_escaped}'{hook_filter}"
-            filter_args = ["-vf", vf]
+            filter_args = ["-vf", vf, "-af", "asetpts=PTS-STARTPTS"]
 
         args = [
             "-i",
@@ -747,6 +780,11 @@ def _render_clip(
         raw_clip.unlink(missing_ok=True)
 
 
+def _extract_video_id(url: str) -> str | None:
+    m = re.search(r"(?:v=|youtu\.be/|/live/|/shorts/)([a-zA-Z0-9_-]{11})", url)
+    return m.group(1) if m else None
+
+
 def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
     url = str(input_data.get("url") or "").strip()
     if not url:
@@ -759,23 +797,56 @@ def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
 
     temp_audio: Path | None = None
     try:
-        job.update(10, "Mengambil info & subtitle YouTube...")
-        video_url, audio_url, video_duration, yt_title, yt_uploader = _get_stream_urls(url)
-        if yt_title:
-            job.input_data["source_title"] = (
-                f"{yt_title} — {yt_uploader}" if yt_uploader else yt_title
-            )
-            job._persist()
+        vid_id = _extract_video_id(url)
+        cache_dir = settings.output_dir / "_cache"
+        cache_file = cache_dir / f"{vid_id}.json" if vid_id else None
 
-        subs = _fetch_youtube_subtitles(url, job.output_dir, language)
-        if subs is not None:
-            sentences, words = subs
-            job.update(45, "Subtitle YouTube ditemukan (skip Whisper)!")
+        if cache_file and cache_file.exists():
+            job.update(45, "Memakai transkrip lokal dari cache (hemat kuota & cepat)...")
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            video_duration = float(cached["video_duration"])
+            yt_title = cached.get("yt_title", "")
+            yt_uploader = cached.get("yt_uploader", "")
+            sentences = cached["sentences"]
+            words = cached["words"]
+            if yt_title:
+                job.input_data["source_title"] = (
+                    f"{yt_title} — {yt_uploader}" if yt_uploader else yt_title
+                )
+                job._persist()
         else:
-            job.update(30, "Subtitle tidak ada, mentranskrip dengan faster-whisper...")
-            sentences, words, temp_audio = _transcribe_from_stream(
-                url, job.output_dir, language
-            )
+            job.update(10, "Mengambil info & subtitle YouTube...")
+            video_url, audio_url, video_duration, yt_title, yt_uploader = _get_stream_urls(url)
+            if yt_title:
+                job.input_data["source_title"] = (
+                    f"{yt_title} — {yt_uploader}" if yt_uploader else yt_title
+                )
+                job._persist()
+
+            subs = _fetch_youtube_subtitles(url, job.output_dir, language)
+            if subs is not None:
+                sentences, words = subs
+                job.update(45, "Subtitle YouTube ditemukan (skip Whisper)!")
+            else:
+                job.update(30, "Subtitle tidak ada, mentranskrip dengan faster-whisper...")
+                sentences, words, temp_audio = _transcribe_from_stream(
+                    url, job.output_dir, language
+                )
+            if cache_file:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(
+                    json.dumps(
+                        {
+                            "video_duration": video_duration,
+                            "yt_title": yt_title,
+                            "yt_uploader": yt_uploader,
+                            "sentences": sentences,
+                            "words": words,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
 
         job.update(55, "Memilih segmen terbaik dengan LLM...")
         segments = _select_segments(
@@ -829,6 +900,8 @@ def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
                     "hashtags": " ".join(dict.fromkeys(hashtags_txt.split())),
                 }
             )
+            job.result = {"videos": list(videos)}
+            job._persist()
 
         job.update(98, "Menyelesaikan semua klip...")
         return {"videos": videos}

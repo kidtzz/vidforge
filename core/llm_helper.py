@@ -51,7 +51,7 @@ class OpenAICompatibleLLMClient(LLMClient):
             f"{self.base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self.api_key}"},
             json={"model": self.model, "messages": messages},
-            timeout=60.0,
+            timeout=180.0,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -80,7 +80,7 @@ class GeminiLLMClient(LLMClient):
 
         last_err = ""
         for attempt in range(3):
-            resp = httpx.post(url, json=body, timeout=60.0)
+            resp = httpx.post(url, json=body, timeout=180.0)
             if not resp.is_error:
                 return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
             last_err = f"Gemini error {resp.status_code}: {resp.text}"
@@ -123,7 +123,7 @@ class ClaudeLLMClient(LLMClient):
                 "content-type": "application/json",
             },
             json=body,
-            timeout=60.0,
+            timeout=180.0,
         )
         if resp.is_error:
             raise RuntimeError(f"Claude error {resp.status_code}: {resp.text}")

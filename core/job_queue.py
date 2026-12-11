@@ -146,6 +146,7 @@ class JobQueue:
             existed = self._jobs.pop(job_id, None) is not None
         job_dir = settings.output_dir / job_id
         if job_dir.exists():
+            (job_dir / "job.json").unlink(missing_ok=True)
             shutil.rmtree(job_dir, ignore_errors=True)
             existed = True
         return existed

@@ -68,14 +68,33 @@ INPUT_SCHEMA = [
             {"label": "Crop Tengah", "value": "crop"},
         ],
     },
+    {
+        "name": "audio_offset",
+        "label": "Audio Offset (detik, misal 0.5 jika suara lebih cepat)",
+        "type": "number",
+        "default": 0,
+        "step": "0.1",
+    },
 ]
 
 
 def _get_live_stream_info(url: str) -> tuple[str, str | None, str, str]:
+    if "twitch.tv" in url.lower():
+        import streamlink
+
+        session = streamlink.Streamlink()
+        session.set_option("http-ssl-verify", False)
+        streams = session.streams(url)
+        stream = streams.get("1080p60") or streams.get("720p60") or streams.get("best")
+        if not stream:
+            raise RuntimeError("Channel Twitch sedang offline atau stream tidak ditemukan.")
+        ch_name = url.rstrip("/").split("/")[-1]
+        return stream.url, None, f"Twitch Live - {ch_name}", ch_name
+
     import yt_dlp
 
     opts: dict[str, Any] = {
-        "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+        "format": "best[height<=1080][ext=mp4]/best[height<=1080]/best/bestvideo[height<=1080]+bestaudio",
         "nocheckcertificate": True,
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
@@ -112,7 +131,7 @@ def _transcribe_chunk(
         mp3 = output_dir / f"{chunk_path.stem}.mp3"
         try:
             ffmpeg_helper.run(
-                ["-i", str(chunk_path), "-vn", "-ar", "16000", "-ac", "1", "-b:a", "32k", str(mp3)]
+                ["-i", str(chunk_path), "-vn", "-af", "highpass=f=200,lowpass=f=3200,afftdn=nf=-25", "-ar", "16000", "-ac", "1", "-b:a", "32k", str(mp3)]
             )
             with mp3.open("rb") as f:
                 form: dict[str, Any] = {
@@ -219,6 +238,7 @@ def _render_live_clip(
     end: float,
     layout: str,
     on_progress: Any = None,
+    audio_offset: float = 0.0,
 ) -> None:
     try:
         ass_escaped = ass_path.relative_to(BASE_DIR).as_posix()
@@ -226,56 +246,58 @@ def _render_live_clip(
         ass_escaped = ass_path.as_posix().replace(":", "\\:")
 
     dur = max(1.0, end - start)
-    raw_cut = output_path.with_name(f"_cut_{output_path.stem}.mp4")
-    try:
-        ffmpeg_helper.run(
-            [
-                "-i", str(chunk_path),
-                "-ss", f"{start:.3f}", "-t", f"{dur:.3f}",
-                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
-                str(raw_cut),
-            ]
+    if layout == "blur":
+        vf = (
+            "[0:v]scale=270:480:force_original_aspect_ratio=increase,"
+            "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
+            "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,ass='{ass_escaped}'[vout]"
         )
+        map_args = ["-filter_complex", vf, "-map", "[vout]", "-map", "1:a:0?" if abs(audio_offset) > 0.01 else "0:a:0?"]
+    elif layout == "split_game":
+        from core.face_helper import detect_facecam_crop
 
-        if layout == "blur":
-            vf = (
-                "[0:v]setpts=PTS-STARTPTS,scale=270:480:force_original_aspect_ratio=increase,"
-                "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
-                "[0:v]setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1[fg];"
-                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,ass='{ass_escaped}'[vout]"
-            )
-            fargs = ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0?"]
-        elif layout == "split_game":
-            vf = (
-                "[0:v]setpts=PTS-STARTPTS,scale=270:480:force_original_aspect_ratio=increase,"
-                "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
-                "[0:v]setpts=PTS-STARTPTS,crop=iw*0.75:ih:iw*0.125:0,"
-                "scale=1080:1160:force_original_aspect_ratio=increase,crop=1080:1160,setsar=1[top];"
-                "[0:v]setpts=PTS-STARTPTS,crop=iw*0.34:ih*0.44:iw*0.66:ih*0.54,"
-                "scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640,setsar=1[bot];"
-                f"[bg][top]overlay=0:40[tmp];[tmp][bot]overlay=0:1200,ass='{ass_escaped}'[vout]"
-            )
-            fargs = ["-filter_complex", vf, "-map", "[vout]", "-map", "0:a:0?"]
-        elif layout == "pad":
-            fargs = [
-                "-vf",
-                f"setpts=PTS-STARTPTS,scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,ass='{ass_escaped}'",
-            ]
-        else:
-            fargs = ["-vf", f"setpts=PTS-STARTPTS,crop=ih*9/16:ih,scale=1080:1920,ass='{ass_escaped}'"]
-
-        ffmpeg_helper.run(
-            [
-                "-i", str(raw_cut),
-                *fargs,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
-                str(output_path),
-            ],
-            on_progress=on_progress,
+        face_crop = detect_facecam_crop(chunk_path)
+        vf = (
+            "[0:v]scale=270:480:force_original_aspect_ratio=increase,"
+            "crop=270:480,boxblur=8:2,scale=1080:1920:flags=bilinear,setsar=1[bg];"
+            "[0:v]crop=iw*0.75:ih:iw*0.125:0,"
+            "scale=1080:1160:force_original_aspect_ratio=increase,crop=1080:1160,setsar=1[top];"
+            f"[0:v]{face_crop},"
+            "scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640,setsar=1[bot];"
+            f"[bg][top]overlay=0:40[tmp];[tmp][bot]overlay=0:1200,ass='{ass_escaped}'[vout]"
         )
-    finally:
-        raw_cut.unlink(missing_ok=True)
+        map_args = ["-filter_complex", vf, "-map", "[vout]", "-map", "1:a:0?" if abs(audio_offset) > 0.01 else "0:a:0?"]
+    elif layout == "pad":
+        map_args = [
+            "-vf",
+            f"scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,ass='{ass_escaped}'",
+            "-map", "0:v:0",
+            "-map", "1:a:0?" if abs(audio_offset) > 0.01 else "0:a:0?",
+        ]
+    else:
+        map_args = [
+            "-vf", f"crop=ih*9/16:ih,scale=1080:1920,ass='{ass_escaped}'",
+            "-map", "0:v:0",
+            "-map", "1:a:0?" if abs(audio_offset) > 0.01 else "0:a:0?",
+        ]
+
+    input_args = ["-i", str(chunk_path)]
+    if abs(audio_offset) > 0.01:
+        input_args.extend(["-itsoffset", f"{audio_offset:.3f}", "-i", str(chunk_path)])
+
+    ffmpeg_helper.run(
+        [
+            *input_args,
+            "-ss", f"{start:.3f}",
+            "-t", f"{dur:.3f}",
+            *map_args,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart",
+            str(output_path),
+        ],
+        on_progress=on_progress,
+    )
 
 
 def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
@@ -301,21 +323,50 @@ def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
         label_tot = "∞" if watch_minutes <= 0 else str(total_chunks)
         job.update(pct, f"Merekam segmen live {idx + 1}/{label_tot} ({chunk_seconds}s)...")
 
-        chunk_path = job.output_dir / f"_live_chunk_{idx + 1}.mp4"
+        chunk_path = job.output_dir / f"_live_chunk_{idx + 1}.ts"
         try:
             rec_args = ["-i", video_url]
             if audio_url:
                 rec_args.extend(["-i", audio_url, "-map", "0:v:0", "-map", "1:a:0"])
-            rec_args.extend(["-t", str(chunk_seconds), "-c", "copy", str(chunk_path)])
-            ffmpeg_helper.run(rec_args)
+            if audio_url is None:
+                rec_args.extend(["-t", str(chunk_seconds), "-c", "copy", str(chunk_path)])
+            else:
+                rec_args.extend([
+                    "-t", str(chunk_seconds),
+                    "-fps_mode", "cfr",
+                    "-af", "aresample=async=1:first_pts=0",
+                    "-c:v", "libx264", "-preset", "ultrafast",
+                    "-c:a", "aac",
+                    str(chunk_path),
+                ])
+            try:
+                ffmpeg_helper.run(rec_args)
+            except Exception as rec_err:
+                job.log(f"Stream URL kedaluwarsa/putus, mencoba refresh URL... ({rec_err})")
+                video_url, audio_url, _, _ = _get_live_stream_info(url)
+                rec_args = ["-i", video_url]
+                if audio_url:
+                    rec_args.extend(["-i", audio_url])
+                if audio_url is None:
+                    rec_args.extend(["-t", str(chunk_seconds), "-c", "copy", str(chunk_path)])
+                else:
+                    rec_args.extend([
+                        "-t", str(chunk_seconds),
+                        "-fps_mode", "cfr",
+                        "-af", "aresample=async=1:first_pts=0",
+                        "-c:v", "libx264", "-preset", "ultrafast",
+                        "-c:a", "aac",
+                        str(chunk_path),
+                    ])
+                ffmpeg_helper.run(rec_args)
             job.update(pct + 5, f"Mentranskrip & memilih momen segmen {idx + 1}...")
             sentences, words = _transcribe_chunk(chunk_path, job.output_dir, language)
             if not sentences:
                 continue
 
             moment = _pick_best_moment(sentences, float(chunk_seconds))
-            if moment.get("hook_score", 0) < 7:
-                job.log(f"Segmen {idx + 1} dilewati (skor {moment.get('hook_score', 0)}/10 < 7)")
+            if moment.get("hook_score", 0) < 4:
+                job.log(f"Segmen {idx + 1} dilewati (skor {moment.get('hook_score', 0)}/10 < 4)")
                 continue
             clip_idx = len(videos) + 1
             ass_path = job.output_dir / f"live_{clip_idx}.ass"
@@ -327,7 +378,9 @@ def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
             out_name = f"live_clip_{clip_idx}.mp4"
             _render_live_clip(
                 chunk_path, ass_path, job.output_dir / out_name,
-                moment["start"], moment["end"], layout, on_progress=job.log
+                moment["start"], moment["end"], layout,
+                on_progress=job.log,
+                audio_offset=float(input_data.get("audio_offset") or 0.0),
             )
             ass_path.unlink(missing_ok=True)
 

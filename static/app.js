@@ -3,37 +3,45 @@ const moduleTitleEl = document.getElementById("module-title");
 const moduleDescEl = document.getElementById("module-desc");
 const moduleFormEl = document.getElementById("module-form");
 
-const statusBoxEl = document.getElementById("status-box");
+const jobDetailSectionEl = document.getElementById("job-detail-section");
+const detailTitleEl = document.getElementById("detail-title");
+const btnBackJobEl = document.getElementById("btn-back-job");
+const btnDetailCancelEl = document.getElementById("btn-detail-cancel");
+let openDetailJobId = null;
+
+btnBackJobEl.onclick = () => {
+  openDetailJobId = null;
+  jobDetailSectionEl.classList.add("hidden");
+  workspaceEl.classList.remove("hidden");
+  resultsSectionEl.classList.toggle("hidden", activeQueue.length === 0);
+};
+
+btnDetailCancelEl.onclick = async () => {
+  if (!openDetailJobId) return;
+  await fetch(`/api/jobs/${openDetailJobId}/cancel`, { method: "POST" });
+};
+
+function openJobDetail(jobId) {
+  openDetailJobId = jobId;
+  workspaceEl.classList.add("hidden");
+  resultsSectionEl.classList.add("hidden");
+  historySectionEl.classList.add("hidden");
+  analyticsSectionEl.classList.add("hidden");
+  scheduleSectionEl.classList.add("hidden");
+  jobDetailSectionEl.classList.remove("hidden");
+  const item = activeQueue.find((x) => x.jobId === jobId);
+  const j = item?.data || { id: jobId, status: "queued", progress: 0, stage: "Memuat..." };
+  detailTitleEl.textContent = j.input_data?.source_title || j.input_data?.url || j.module_name || jobId;
+  updateStatusUI(j);
+  btnDetailCancelEl.classList.toggle("hidden", j.status !== "queued" && j.status !== "running");
+  renderResults(j.result?.videos || [], jobId);
+}
 const statusBadgeEl = document.getElementById("status-badge");
 const statusStageEl = document.getElementById("status-stage");
 const statusPercentEl = document.getElementById("status-percent");
 const progressBarEl = document.getElementById("progress-bar");
 const statusLogsEl = document.getElementById("status-logs");
 const statusErrorEl = document.getElementById("status-error");
-const btnCancelJobEl = document.getElementById("btn-cancel-job");
-const btnNewJobEl = document.getElementById("btn-new-job");
-
-btnCancelJobEl.onclick = async () => {
-  if (!activeModule) return;
-  const mJob = jobsByModule[activeModule.id];
-  if (!mJob?.jobId) return;
-  btnCancelJobEl.disabled = true;
-  await fetch(`/api/jobs/${mJob.jobId}/cancel`, { method: "POST" });
-};
-
-btnNewJobEl.onclick = () => {
-  if (!activeModule) return;
-  const modId = activeModule.id;
-  if (jobsByModule[modId]?.timer) clearInterval(jobsByModule[modId].timer);
-  delete jobsByModule[modId];
-  saveActiveJobs();
-  statusBoxEl.classList.add("hidden");
-  resultsSectionEl.classList.add("hidden");
-  resultsGridEl.innerHTML = "";
-  moduleFormEl.reset();
-  const btn = moduleFormEl.querySelector("button[type='submit']");
-  if (btn) btn.disabled = false;
-};
 
 const resultsSectionEl = document.getElementById("results-section");
 const resultsGridEl = document.getElementById("results-grid");
@@ -92,6 +100,104 @@ ttAnalyticsAccountEl.onchange = () => loadTikTokAnalytics();
 let modules = [];
 let activeModule = null;
 const jobsByModule = {};
+const liveJobsQueueEl = document.getElementById("live-jobs-queue");
+const activeQueue = JSON.parse(localStorage.getItem("vidforge_queue") || "[]");
+
+function saveQueue() {
+  localStorage.setItem("vidforge_queue", JSON.stringify(activeQueue.slice(0, 15)));
+}
+
+function renderLiveQueue() {
+  if (!liveJobsQueueEl) return;
+  const filtered = activeModule
+    ? activeQueue.filter((item) => (item.moduleId || item.data?.module) === activeModule.id)
+    : activeQueue;
+  if (!filtered.length) {
+    liveJobsQueueEl.innerHTML = "";
+    resultsSectionEl.classList.add("hidden");
+    return;
+  }
+  if (!workspaceEl.classList.contains("hidden")) {
+    resultsSectionEl.classList.remove("hidden");
+  }
+  liveJobsQueueEl.innerHTML = "";
+  const runningItems = filtered.filter((item) => {
+    const st = item.data?.status || "queued";
+    return st === "queued" || st === "running";
+  });
+  const finishedItems = filtered.filter((item) => {
+    const st = item.data?.status || "queued";
+    return st !== "queued" && st !== "running";
+  });
+
+  const appendQueueCard = (item) => {
+    const j = item.data || { id: item.jobId, module_name: item.moduleId, status: "queued", progress: 0, stage: "Menunggu..." };
+    const src = j.input_data?.source_title || j.input_data?.url || j.input_data?.product_name || j.input_data?.topic || j.id;
+    const card = document.createElement("div");
+    card.className = "status-box";
+    card.style.marginTop = "0";
+    card.style.padding = "10px 12px";
+    card.innerHTML = `
+      <div class="status-row" style="margin-bottom:0;gap:8px;cursor:pointer;" onclick="openJobDetail('${j.id}')">
+        <span class="pill ${j.status}">${j.status}</span>
+        <strong style="font-size:0.85rem;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(src)}</strong>
+        <span style="font-size:0.82rem;font-weight:600;">${j.progress ?? 0}%</span>
+        <button type="button" class="btn-icon" style="padding:3px 8px;" onclick="event.stopPropagation();removeQueueJob('${j.id}')">✕</button>
+      </div>
+      <div class="muted" style="margin:4px 0 0;font-size:0.78rem;cursor:pointer;" onclick="openJobDetail('${j.id}')">${escapeHtml(j.stage || "")}</div>
+    `;
+    liveJobsQueueEl.appendChild(card);
+  };
+
+  runningItems.forEach(appendQueueCard);
+  if (runningItems.length && finishedItems.length) {
+    const sep = document.createElement("div");
+    sep.className = "muted";
+    sep.style.cssText = "font-size:0.78rem;font-weight:600;margin:6px 0 2px;padding-top:8px;border-top:1px solid var(--border);";
+    sep.textContent = "Selesai";
+    liveJobsQueueEl.appendChild(sep);
+  }
+  finishedItems.forEach(appendQueueCard);
+}
+
+async function cancelQueueJob(jobId) {
+  await fetch(`/api/jobs/${jobId}/cancel`, { method: "POST" });
+}
+
+function removeQueueJob(jobId) {
+  const idx = activeQueue.findIndex((x) => x.jobId === jobId);
+  if (idx !== -1) activeQueue.splice(idx, 1);
+  saveQueue();
+  if (!openDetailJobId) renderLiveQueue();
+}
+
+function openQueueResult(jobId) {
+  const item = activeQueue.find((x) => x.jobId === jobId);
+  if (item?.data?.result?.videos) {
+    renderResults(item.data.result.videos, jobId);
+  }
+}
+
+setInterval(async () => {
+  const running = activeQueue.filter((x) => !x.data || x.data.status === "queued" || x.data.status === "running");
+  if (!running.length) return;
+  for (const item of running) {
+    try {
+      const r = await fetch(`/api/jobs/${item.jobId}`);
+      if (r.ok) item.data = await r.json();
+    } catch (_) {}
+  }
+  saveQueue();
+  if (!openDetailJobId) renderLiveQueue();
+  if (openDetailJobId) {
+    const cur = activeQueue.find((x) => x.jobId === openDetailJobId);
+    if (cur?.data) {
+      updateStatusUI(cur.data);
+      btnDetailCancelEl.classList.toggle("hidden", cur.data.status !== "queued" && cur.data.status !== "running");
+      if (cur.data.result?.videos?.length) renderResults(cur.data.result.videos, openDetailJobId);
+    }
+  }
+}, 1500);
 const formDraftsByModule = {};
 
 function saveActiveJobs() {
@@ -175,6 +281,10 @@ function selectModule(moduleId) {
   historySectionEl.classList.add("hidden");
   analyticsSectionEl.classList.add("hidden");
   scheduleSectionEl.classList.add("hidden");
+  jobDetailSectionEl.classList.add("hidden");
+  document.getElementById("monitor-settings-section")?.classList.add("hidden");
+  document.getElementById("channel-detail-section")?.classList.add("hidden");
+  openDetailJobId = null;
 
   activeModule = modules.find((m) => m.id === moduleId);
   if (!activeModule) return;
@@ -193,6 +303,10 @@ function selectModule(moduleId) {
   renderForm(activeModule.input_schema);
 
   const submitBtn = moduleFormEl.querySelector("button[type='submit']");
+  if (activeQueue.length > 0) {
+    resultsSectionEl.classList.remove("hidden");
+    renderLiveQueue();
+  }
   if (mJob && mJob.data) {
     statusBoxEl.classList.remove("hidden");
     updateStatusUI(mJob.data);
@@ -207,7 +321,6 @@ function selectModule(moduleId) {
       resultsSectionEl.classList.add("hidden");
     }
   } else {
-    statusBoxEl.classList.add("hidden");
     resultsSectionEl.classList.add("hidden");
     if (submitBtn) submitBtn.disabled = false;
   }
@@ -362,7 +475,6 @@ moduleFormEl.onsubmit = async (e) => {
   const modId = activeModule.id;
   resultsSectionEl.classList.add("hidden");
   resultsGridEl.innerHTML = "";
-  statusBoxEl.classList.remove("hidden");
   statusErrorEl.classList.add("hidden");
   updateStatusUI({ status: "queued", progress: 0, stage: "Mengirim job..." });
 
@@ -381,6 +493,11 @@ moduleFormEl.onsubmit = async (e) => {
     }
     if (jobsByModule[modId]?.timer) clearInterval(jobsByModule[modId].timer);
     jobsByModule[modId] = { jobId: data.id, timer: null, data };
+    activeQueue.unshift({ jobId: data.id, moduleId: modId, data });
+    saveQueue();
+    resultsSectionEl.classList.remove("hidden");
+    renderLiveQueue();
+    submitBtn.disabled = false;
     saveActiveJobs();
     pollModuleJob(modId, data.id);
   } catch (err) {
@@ -408,13 +525,13 @@ function pollModuleJob(moduleId, jobId) {
       const job = await res.json();
       jobsByModule[moduleId].data = job;
 
-      const onWorkspace = !workspaceEl.classList.contains("hidden");
+      const onWorkspace = !openDetailJobId && !workspaceEl.classList.contains("hidden");
       if (onWorkspace && activeModule && activeModule.id === moduleId) {
         statusBoxEl.classList.remove("hidden");
         updateStatusUI(job);
         const btn = moduleFormEl.querySelector("button[type='submit']");
         if (job.status === "queued" || job.status === "running") {
-          if (btn) btn.disabled = true;
+          if (btn) btn.disabled = false;
           if (job.input_data) {
             for (const [k, v] of Object.entries(job.input_data)) {
               const el = moduleFormEl.elements[k];
@@ -455,9 +572,6 @@ function updateStatusUI(job) {
   progressBarEl.style.width = `${job.progress ?? 0}%`;
 
   const isRunning = job.status === "queued" || job.status === "running";
-  btnCancelJobEl.classList.toggle("hidden", !isRunning);
-  btnCancelJobEl.disabled = false;
-  btnNewJobEl.classList.toggle("hidden", isRunning);
 
   if (job.logs && job.logs.length > 0) {
     statusLogsEl.textContent = job.logs.join("\n");
@@ -541,10 +655,44 @@ function renderResults(videos, jobId) {
         ${thumbBtn}
         ${ytBtn}
         ${ttBtn}
+        ${v.ig_uploaded
+          ? `<span class="btn-download" style="background:#16a34a;color:#fff;margin-top:4px;">✓ Uploaded to Instagram</span>`
+          : (jid ? `<div style="display:flex;gap:6px;margin-top:4px;">
+               <select class="ig-account" style="background:var(--surface);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:6px 8px;font-size:0.82rem;">
+                 <option value="akun1">Akun 1</option>
+                 <option value="akun2">Akun 2</option>
+                 <option value="akun3">Akun 3</option>
+               </select>
+               <button type="button" class="btn-download ig-upload-btn" style="flex:1;margin-top:0;background:linear-gradient(45deg,#f09433,#e6683c,#dc2743,#cc2366,#bc1888);color:#fff;border:none;cursor:pointer;">Upload ke Instagram</button>
+             </div>` : "")}
         ${regenBtns}
       </div>
     `;
     resultsGridEl.appendChild(card);
+    const igUploadBtn = card.querySelector(".ig-upload-btn");
+    if (igUploadBtn) {
+      igUploadBtn.onclick = async () => {
+        igUploadBtn.disabled = true;
+        igUploadBtn.textContent = "Mengunggah ke Instagram...";
+        try {
+          const cap = `${v.title || ""}\n\n${v.caption || ""} ${v.hashtags || ""}`.trim();
+          const acc = card.querySelector(".ig-account")?.value || "akun1";
+          const res = await fetch("/api/instagram/upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ job_id: jid, filename: v.filename, caption: cap, account: acc }),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || "Gagal upload ke Instagram");
+          igUploadBtn.textContent = "✓ Uploaded to Instagram";
+          igUploadBtn.style.background = "#16a34a";
+        } catch (err) {
+          alert(err.message);
+          igUploadBtn.disabled = false;
+          igUploadBtn.textContent = "Upload ke Instagram";
+        }
+      };
+    }
     const ytUploadBtn = card.querySelector(".yt-upload-btn");
     if (ytUploadBtn) {
       ytUploadBtn.onclick = () =>
@@ -557,7 +705,6 @@ function renderResults(videos, jobId) {
         );
     }
   });
-  resultsSectionEl.classList.remove("hidden");
 }
 
 function escapeHtml(str) {
@@ -603,24 +750,29 @@ async function showHistory() {
   resultsSectionEl.classList.add("hidden");
   analyticsSectionEl.classList.add("hidden");
   scheduleSectionEl.classList.add("hidden");
+  jobDetailSectionEl.classList.add("hidden");
+  document.getElementById("monitor-settings-section")?.classList.add("hidden");
+  document.getElementById("channel-detail-section")?.classList.add("hidden");
+  openDetailJobId = null;
   historySectionEl.classList.remove("hidden");
   document.querySelectorAll(".module-btn").forEach((b) => b.classList.remove("active"));
   document.getElementById("nav-history").classList.add("active");
 
-  const res = await fetch("/api/jobs");
+  const res = await fetch("/api/jobs", { cache: "no-store" });
   const jobs = await res.json();
   const totalBytes = jobs.reduce((acc, j) => acc + (j.size_bytes || 0), 0);
 
   historyListEl.innerHTML = jobs.length
     ? `<div class="status-box" style="margin-top:0;display:flex;justify-content:space-between;align-items:center;">
-         <span>Total Job: <strong>${jobs.length}</strong></span>
-         <span>Total Penyimpanan: <strong>${formatBytes(totalBytes)}</strong></span>
+         <span>Total Job: <strong id="history-total-jobs">${jobs.length}</strong></span>
+         <span>Total Penyimpanan: <strong id="history-total-bytes">${formatBytes(totalBytes)}</strong></span>
        </div>`
     : '<p class="muted">Belum ada riwayat job.</p>';
 
   jobs.forEach((j) => {
     const card = document.createElement("div");
-    card.className = "status-box";
+    card.className = "status-box history-card";
+    card.dataset.size = String(j.size_bytes || 0);
     const errHtml = j.error
       ? `<pre class="error-text" style="white-space:pre-wrap;max-height:120px;overflow:auto;background:#11131a;padding:8px;border-radius:6px;">${escapeHtml(j.error)}</pre>`
       : "";
@@ -648,13 +800,37 @@ async function openJobResult(jobId) {
   const job = await res.json();
   historySectionEl.classList.add("hidden");
   workspaceEl.classList.add("hidden");
-  resultsSectionEl.style.gridColumn = "1 / -1";
+  resultsSectionEl.classList.add("hidden");
+  openDetailJobId = jobId;
+  detailTitleEl.textContent = job.title || job.module || jobId;
+  updateStatusUI(job);
   renderResults(job.result?.videos || [], jobId);
-  resultsSectionEl.classList.remove("hidden");
+  jobDetailSectionEl.classList.remove("hidden");
 }
 
-async function deleteJob(jobId) {
+async function deleteJob(jobId, btnEl) {
+  const targetEl = btnEl || window.event?.target;
+  const card = targetEl?.closest?.(".history-card, .status-box, .card");
+  if (card) card.remove();
+  const remainingCards = historyListEl ? Array.from(historyListEl.querySelectorAll(".history-card")) : [];
+  const totalJobsEl = document.getElementById("history-total-jobs");
+  const totalBytesEl = document.getElementById("history-total-bytes");
+  if (totalJobsEl) totalJobsEl.textContent = String(remainingCards.length);
+  if (totalBytesEl) {
+    const sum = remainingCards.reduce((acc, el) => acc + Number(el.dataset.size || 0), 0);
+    totalBytesEl.textContent = formatBytes(sum);
+  }
   await fetch(`/api/jobs/${jobId}`, { method: "DELETE" });
+  activeQueue = activeQueue.filter((item) => item.jobId !== jobId);
+  saveQueue();
+  Object.keys(jobsByModule).forEach((m) => {
+    if (jobsByModule[m]?.jobId === jobId) {
+      if (jobsByModule[m].timer) clearInterval(jobsByModule[m].timer);
+      delete jobsByModule[m];
+    }
+  });
+  saveActiveJobs();
+  renderLiveQueue();
   showHistory();
 }
 
@@ -662,6 +838,8 @@ async function showSettings() {
   workspaceEl.classList.add("hidden");
   resultsSectionEl.classList.add("hidden");
   historySectionEl.classList.add("hidden");
+  jobDetailSectionEl.classList.add("hidden");
+  openDetailJobId = null;
   settingsSectionEl.classList.remove("hidden");
   document.querySelectorAll(".module-btn").forEach((b) => b.classList.remove("active"));
   document.getElementById("nav-settings").classList.add("active");
@@ -768,10 +946,17 @@ async function showAnalytics() {
   resultsSectionEl.classList.add("hidden");
   historySectionEl.classList.add("hidden");
   scheduleSectionEl.classList.add("hidden");
+  jobDetailSectionEl.classList.add("hidden");
+  document.getElementById("monitor-settings-section")?.classList.add("hidden");
+  document.getElementById("channel-detail-section")?.classList.add("hidden");
+  openDetailJobId = null;
   analyticsSectionEl.classList.remove("hidden");
+  document.getElementById("monitor-settings-section")?.classList.add("hidden");
+  document.getElementById("channel-detail-section")?.classList.add("hidden");
   document.querySelectorAll(".module-btn").forEach((b) => b.classList.remove("active"));
   document.getElementById("nav-analytics").classList.add("active");
 
+  loadMonitorNotifications();
   loadConnectedAccounts();
   loadYouTubeAnalytics();
   loadTikTokAnalytics();
@@ -909,27 +1094,118 @@ async function showSchedule() {
   resultsSectionEl.classList.add("hidden");
   historySectionEl.classList.add("hidden");
   analyticsSectionEl.classList.add("hidden");
+  jobDetailSectionEl.classList.add("hidden");
+  openDetailJobId = null;
   scheduleSectionEl.classList.remove("hidden");
   document.querySelectorAll(".module-btn").forEach((b) => b.classList.remove("active"));
   document.getElementById("nav-schedule").classList.add("active");
 
   const cfg = await (await fetch("/api/schedule")).json();
-  const chLines = (cfg.channels || []).map((c) => `${c.handle} | ${c.layout} | ${c.num_clips} klip | ${c.duration}s`).join("\n");
+  window._scheduleCfg = cfg;
+  const channels = cfg.channels || [];
+  const chCards = channels.length
+    ? channels.map((c, idx) => `
+        <div class="status-box" style="margin-top:0;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;border-radius:10px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:0.9rem;">${escapeHtml(c.handle)}</strong>
+            <span class="pill">${escapeHtml(c.layout || "blur")}</span>
+            <span class="pill">${c.num_clips || 3} klip</span>
+            <span class="pill">${c.duration || 40}s</span>
+          </div>
+          <button type="button" class="btn-icon" title="Hapus channel" style="padding:5px 10px;font-size:0.82rem;color:#f87171;border-color:rgba(248,113,113,0.3);" onclick="removeScheduleChannel(${idx})">✕ Hapus</button>
+        </div>
+      `).join("")
+    : '<p class="muted" style="margin:0;">Belum ada channel terjadwal.</p>';
+
   scheduleContentEl.innerHTML = `
-    <div class="status-box" style="margin-top:0;display:flex;justify-content:space-between;align-items:center;">
-      <span>Status: <strong>${cfg.enabled ? "Aktif" : "Nonaktif"}</strong> (Terakhir jalan: ${cfg.last_run || "Belum pernah"})</span>
-      <button type="button" class="btn-icon" onclick="toggleSchedule(${!cfg.enabled})">${cfg.enabled ? "Matikan" : "Aktifkan"}</button>
+    <div class="status-box" style="margin-top:0;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;border-radius:10px;">
+      <div>
+        <span class="pill ${cfg.enabled ? "done" : ""}" style="margin-right:8px;">${cfg.enabled ? "● Aktif" : "Nonaktif"}</span>
+        <span class="muted" style="font-size:0.84rem;">Terakhir jalan: ${cfg.last_run || "Belum pernah"}</span>
+        <div class="muted" style="font-size:0.76rem;margin-top:4px;">Jika ada video baru, job otomatis dibuat dan bisa dipantau di <strong>YouTube Clips → Antrean Job</strong> &amp; <strong>Riwayat</strong>.</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:6px;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:4px 10px;">
+          <label for="sch-interval" class="muted" style="font-size:0.82rem;margin:0;white-space:nowrap;">Interval:</label>
+          <input id="sch-interval" type="number" min="1" max="24" value="${cfg.interval_hours || 6}" style="width:48px;padding:2px 4px;text-align:center;border:none;background:transparent;color:var(--text);font-weight:600;" onchange="saveScheduleInterval()" />
+          <span class="muted" style="font-size:0.82rem;">jam</span>
+        </div>
+        <button type="button" class="btn-icon" style="padding:6px 12px;" onclick="toggleSchedule(${!cfg.enabled})">${cfg.enabled ? "Matikan" : "Aktifkan"}</button>
+      </div>
     </div>
-    <div class="field">
-      <label>Interval Cek (jam)</label>
-      <input id="sch-interval" type="number" min="1" max="24" value="${cfg.interval_hours || 6}" />
+
+    <div class="status-box" style="margin-top:0;padding:14px;border-radius:10px;">
+      <strong style="display:block;font-size:0.9rem;margin-bottom:10px;">Tambah Channel Jadwal</strong>
+      <div style="display:grid;grid-template-columns:2fr 1.2fr 1fr 1fr;gap:10px;align-items:end;">
+        <div class="field" style="margin:0;">
+          <label style="font-size:0.78rem;">Channel (@handle)</label>
+          <input id="sch-add-handle" type="text" placeholder="@WindahBasudara" style="height:38px;" />
+        </div>
+        <div class="field" style="margin:0;">
+          <label style="font-size:0.78rem;">Layout</label>
+          <select id="sch-add-layout" style="height:38px;">
+            <option value="blur">Blur</option>
+            <option value="crop">Crop</option>
+            <option value="full">Full</option>
+            <option value="split">Split Game</option>
+          </select>
+        </div>
+        <div class="field" style="margin:0;">
+          <label style="font-size:0.78rem;">Jumlah Klip</label>
+          <input id="sch-add-clips" type="number" min="1" max="10" value="3" style="height:38px;" />
+        </div>
+        <div class="field" style="margin:0;">
+          <label style="font-size:0.78rem;">Durasi (dtk)</label>
+          <input id="sch-add-dur" type="number" min="10" max="180" value="40" style="height:38px;" />
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;margin-top:10px;">
+        <button type="button" class="btn-primary" style="padding:8px 18px;" onclick="addScheduleChannel()">+ Tambah Channel</button>
+      </div>
     </div>
-    <div class="field">
-      <label>Daftar Channel (handle | layout | jumlah_klip | durasi)</label>
-      <textarea id="sch-channels" rows="5">${escapeHtml(chLines)}</textarea>
+
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      ${chCards}
     </div>
-    <button type="button" class="btn-primary" onclick="saveScheduleForm(${!!cfg.enabled})">Simpan Jadwal</button>
   `;
+}
+
+async function saveScheduleInterval() {
+  const interval_hours = parseInt(document.getElementById("sch-interval").value || "6", 10);
+  const cfg = window._scheduleCfg || {};
+  await fetch("/api/schedule", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: !!cfg.enabled, interval_hours, channels: cfg.channels || [] }),
+  });
+  showSchedule();
+}
+
+async function addScheduleChannel() {
+  const handle = document.getElementById("sch-add-handle").value.trim();
+  if (!handle) return;
+  const layout = document.getElementById("sch-add-layout").value || "blur";
+  const num_clips = parseInt(document.getElementById("sch-add-clips").value || "3", 10);
+  const duration = parseInt(document.getElementById("sch-add-dur").value || "40", 10);
+  const cfg = window._scheduleCfg || {};
+  const channels = [...(cfg.channels || []), { handle, layout, num_clips, duration }];
+  await fetch("/api/schedule", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: !!cfg.enabled, interval_hours: cfg.interval_hours || 6, channels }),
+  });
+  showSchedule();
+}
+
+async function removeScheduleChannel(idx) {
+  const cfg = window._scheduleCfg || {};
+  const channels = (cfg.channels || []).filter((_, i) => i !== idx);
+  await fetch("/api/schedule", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: !!cfg.enabled, interval_hours: cfg.interval_hours || 6, channels }),
+  });
+  showSchedule();
 }
 
 async function toggleSchedule(enable) {
@@ -962,4 +1238,377 @@ async function saveScheduleForm(enabled) {
   showSchedule();
 }
 
+let _lastNotifIds = new Set();
+
+function isWithin7Days(dateStr) {
+  if (!dateStr) return false;
+  const d = new Date(String(dateStr).slice(0, 10));
+  if (Number.isNaN(d.getTime())) return false;
+  return Date.now() - d.getTime() <= 7 * 86400000;
+}
+
+async function loadMonitorNotifications(triggerDesktop = false) {
+  try {
+    const [res, cfgRes] = await Promise.all([
+      fetch("/api/monitor/notifications", { cache: "no-store" }),
+      fetch("/api/monitor/settings", { cache: "no-store" }),
+    ]);
+    if (!res.ok) return;
+    const data = await res.json();
+    const cfg = cfgRes.ok ? await cfgRes.json() : { channels: [] };
+    const chListEl = document.getElementById("dashboard-channel-list");
+    const listEl = document.getElementById("monitor-notifications-list");
+    const badgeEl = document.getElementById("monitor-unread-badge");
+    const navBadgeEl = document.getElementById("nav-dashboard-badge");
+    const unread = data.unread || 0;
+
+    if (badgeEl) {
+      badgeEl.textContent = String(unread);
+      badgeEl.style.display = unread > 0 ? "inline-block" : "none";
+    }
+    if (navBadgeEl) {
+      navBadgeEl.textContent = String(unread);
+      navBadgeEl.style.display = unread > 0 ? "inline-block" : "none";
+    }
+
+    const notifs = data.notifications || [];
+    if (chListEl) {
+      const channels = cfg.channels || [];
+      if (!channels.length) {
+        chListEl.innerHTML = "";
+      } else {
+        chListEl.innerHTML = "";
+        channels.forEach((ch) => {
+          const latest =
+            notifs.find((n) => n.channel === ch.channel && n.type === "live") ||
+            notifs.find((n) => n.channel === ch.channel);
+          const row = document.createElement("div");
+          const isLive = latest?.type === "live";
+          const isNew = latest && !isLive && isWithin7Days(latest.created_at);
+          const accent = isLive ? "#ef4444" : isNew ? "#22c55e" : "var(--border)";
+          const dotColor = isLive ? "#ef4444" : isNew ? "#22c55e" : (ch.enabled ? "#64748b" : "#334155");
+          const initial = escapeHtml((ch.channel.replace(/^@/, "")[0] || "C").toUpperCase());
+          const statusLabel = isLive ? "● LIVE" : isNew ? "Baru" : (ch.enabled ? "Pantau" : "Off");
+          const pillCls = isLive ? "live-badge" : isNew ? "done" : "";
+          const dotCls = isLive ? "live-dot" : "";
+          const titleTip = latest ? escapeHtml(latest.title) : "Belum ada update terbaru";
+          const actions = latest
+            ? `<a href="${escapeHtml(latest.url)}" target="_blank" title="Buka di YouTube" class="btn-icon" style="text-decoration:none;padding:4px 8px;font-size:0.78rem;border-radius:6px;" onclick="event.stopPropagation()">↗</a>
+               <button type="button" title="${isLive ? "Proses di Live Clipper" : "Proses di YouTube Clips"}" class="btn-download" style="border:none;cursor:pointer;padding:4px 9px;font-size:0.78rem;border-radius:6px;" onclick="event.stopPropagation();useNotifInClips('${escapeHtml(latest.url)}', ${isLive})">▶</button>`
+            : "";
+          row.className = "status-box";
+          row.style.cssText = `margin-top:0;padding:10px 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;border-left:3px solid ${accent};border-radius:10px;cursor:pointer;transition:transform .15s ease;`;
+          row.onclick = () => openChannelNotifs(ch.channel);
+          row.innerHTML = `
+            <div style="display:flex;align-items:center;gap:10px;min-width:0;flex:1;" title="${titleTip}">
+              <div style="position:relative;width:32px;height:32px;border-radius:50%;background:var(--surface-2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:0.85rem;flex-shrink:0;">
+                ${initial}
+                <span class="${dotCls}" style="position:absolute;bottom:-1px;right:-1px;width:9px;height:9px;border-radius:50%;background:${dotColor};border:2px solid var(--surface);"></span>
+              </div>
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:6px;">
+                  <strong style="font-size:0.86rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(ch.channel)}</strong>
+                  <span class="pill ${pillCls}" style="font-size:0.68rem;padding:1px 6px;">${statusLabel}</span>
+                </div>
+                <div class="muted" style="font-size:0.75rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${titleTip}</div>
+              </div>
+            </div>
+            <div style="display:flex;gap:5px;flex-shrink:0;">${actions}</div>
+          `;
+          chListEl.appendChild(row);
+        });
+      }
+    }
+    if (triggerDesktop && "Notification" in window && Notification.permission === "granted") {
+      notifs.forEach((n) => {
+        if (!n.read && !_lastNotifIds.has(n.id)) {
+          const tag = n.type === "live" ? "LIVE" : "Video Baru";
+          new Notification(`${tag}: ${n.channel}`, { body: n.title });
+        }
+      });
+    }
+    notifs.forEach((n) => _lastNotifIds.add(n.id));
+
+    window._latestMonitorNotifs = notifs;
+  } catch (_) {}
+}
+
+window.openChannelNotifs = function (channelName) {
+  workspaceEl.classList.add("hidden");
+  resultsSectionEl.classList.add("hidden");
+  historySectionEl.classList.add("hidden");
+  analyticsSectionEl.classList.add("hidden");
+  scheduleSectionEl.classList.add("hidden");
+  jobDetailSectionEl.classList.add("hidden");
+  document.getElementById("monitor-settings-section")?.classList.add("hidden");
+  document.getElementById("channel-detail-section")?.classList.remove("hidden");
+  document.getElementById("channel-detail-title").textContent = channelName;
+
+  const listEl = document.getElementById("channel-detail-list");
+  const rawItems = (window._latestMonitorNotifs || []).filter(
+    (n) => n.channel === channelName && (n.type === "live" || isWithin7Days(n.created_at))
+  );
+  const seenKeys = new Set();
+  const items = rawItems.filter((n) => {
+    const key = `${n.type}:${n.video_id || n.url || n.title}`;
+    if (seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    return true;
+  }).sort((a, b) => {
+    if (a.type === "live" && b.type !== "live") return -1;
+    if (b.type === "live" && a.type !== "live") return 1;
+    return String(b.created_at || "").localeCompare(String(a.created_at || ""));
+  });
+  if (!items.length) {
+    listEl.innerHTML = '<p class="muted" style="margin:0;">Belum ada video baru atau live dari channel ini.</p>';
+    return;
+  }
+  listEl.innerHTML = "";
+  items.forEach((n) => {
+    const row = document.createElement("div");
+    row.className = "status-box";
+    row.style.cssText = "margin-top:0;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;";
+    const isLive = n.type === "live";
+    const isStream = n.type === "stream";
+    const isRecent = isWithin7Days(n.created_at);
+    const typeLabel = isLive ? "● LIVE" : isStream ? "STREAM" : (isRecent ? "VIDEO TERBARU" : "VIDEO");
+    const pillClass = isLive ? "live-badge" : isStream ? "stream-badge" : (isRecent ? "done" : "");
+    row.innerHTML = `
+      <div style="flex:1;min-width:220px;">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;">
+          <span class="pill ${pillClass}">${typeLabel}</span>
+          <span class="muted" style="font-size:0.75rem;">${escapeHtml(String(n.created_at || "").slice(0, 10))}</span>
+        </div>
+        <div style="font-size:0.88rem;">${escapeHtml(n.title)}</div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <a href="${escapeHtml(n.url)}" target="_blank" class="btn-icon" style="text-decoration:none;padding:5px 10px;">Buka</a>
+        <button type="button" class="btn-download" style="border:none;cursor:pointer;padding:5px 10px;" onclick="useNotifInClips('${escapeHtml(n.url)}', ${isLive})">Proses</button>
+      </div>
+    `;
+    listEl.appendChild(row);
+  });
+};
+
+document.getElementById("btn-back-from-channel")?.addEventListener("click", showAnalytics);
+
+window.useNotifInClips = function (url, isLive = false) {
+  const modId = isLive ? "live_clipper" : "youtube_clips";
+  try {
+    const drafts = JSON.parse(localStorage.getItem("vidforge_drafts") || "{}");
+    drafts[modId] = { ...(drafts[modId] || {}), url };
+    localStorage.setItem("vidforge_drafts", JSON.stringify(drafts));
+  } catch (_) {}
+  selectModule(modId);
+  const fill = () => {
+    const urlInput = moduleFormEl?.elements?.["url"] || moduleFormEl?.querySelector("input");
+    if (urlInput) {
+      urlInput.value = url;
+      urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+      urlInput.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  };
+  fill();
+  setTimeout(fill, 100);
+};
+
+let _monitorChannels = [];
+let _monitorInterval = 5;
+
+function resetMonitorForm() {
+  document.getElementById("mon-edit-id").value = "";
+  document.getElementById("mon-channel-input").value = "";
+  document.getElementById("mon-ch-video").checked = true;
+  document.getElementById("mon-ch-live").checked = true;
+  document.getElementById("mon-ch-enabled").checked = true;
+  document.getElementById("mon-submit-btn").textContent = "+ Tambah Channel";
+  document.getElementById("mon-cancel-edit-btn").classList.add("hidden");
+}
+
+function renderMonitorChannelList() {
+  const listEl = document.getElementById("mon-channel-list");
+  if (!listEl) return;
+  if (!_monitorChannels.length) {
+    listEl.innerHTML = '<p class="muted" style="margin:0;">Belum ada channel target. Tambahkan melalui form di atas.</p>';
+    return;
+  }
+  listEl.innerHTML = "";
+  _monitorChannels.forEach((ch) => {
+    const row = document.createElement("div");
+    row.className = "status-box";
+    row.style.cssText = "margin-top:0;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;";
+    const badges = [
+      ch.enabled ? '<span class="pill done">Aktif</span>' : '<span class="pill">Nonaktif</span>',
+      ch.notify_new_video ? '<span class="pill">Video Baru</span>' : "",
+      ch.notify_live ? '<span class="pill">Live</span>' : "",
+    ].filter(Boolean).join(" ");
+    row.innerHTML = `
+      <div style="flex:1;min-width:200px;">
+        <div style="font-weight:600;font-size:0.92rem;margin-bottom:4px;">${escapeHtml(ch.channel)}</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">${badges}</div>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn-icon" style="padding:5px 10px;" onclick="editMonitorChannel('${ch.id}')">Edit</button>
+        <button type="button" class="btn-danger" style="padding:5px 10px;" onclick="deleteMonitorChannel('${ch.id}')">Hapus</button>
+      </div>
+    `;
+    listEl.appendChild(row);
+  });
+}
+
+async function persistMonitorSettings(msg = "Tersimpan!") {
+  const interval = parseInt(document.getElementById("mon-interval")?.value, 10) || _monitorInterval || 5;
+  _monitorInterval = interval;
+  const res = await fetch("/api/monitor/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      enabled: true,
+      interval_minutes: interval,
+      channels: _monitorChannels,
+    }),
+  });
+  const cfg = await res.json();
+  _monitorChannels = cfg.channels || [];
+  renderMonitorChannelList();
+  const statusEl = document.getElementById("mon-save-status");
+  if (statusEl) statusEl.textContent = msg;
+  fetch("/api/monitor/check", { method: "POST" })
+    .then(() => loadMonitorNotifications(true))
+    .catch(() => {});
+}
+
+window.editMonitorChannel = function (id) {
+  const ch = _monitorChannels.find((c) => c.id === id);
+  if (!ch) return;
+  document.getElementById("mon-edit-id").value = ch.id;
+  document.getElementById("mon-channel-input").value = ch.channel;
+  document.getElementById("mon-ch-video").checked = !!ch.notify_new_video;
+  document.getElementById("mon-ch-live").checked = !!ch.notify_live;
+  document.getElementById("mon-ch-enabled").checked = !!ch.enabled;
+  document.getElementById("mon-submit-btn").textContent = "Simpan Perubahan";
+  document.getElementById("mon-cancel-edit-btn").classList.remove("hidden");
+  document.getElementById("mon-channel-input").focus();
+};
+
+window.deleteMonitorChannel = async function (id) {
+  _monitorChannels = _monitorChannels.filter((c) => c.id !== id);
+  await persistMonitorSettings("Channel dihapus!");
+};
+
+async function openMonitorSettings() {
+  workspaceEl.classList.add("hidden");
+  resultsSectionEl.classList.add("hidden");
+  historySectionEl.classList.add("hidden");
+  analyticsSectionEl.classList.add("hidden");
+  scheduleSectionEl.classList.add("hidden");
+  jobDetailSectionEl.classList.add("hidden");
+  document.getElementById("monitor-settings-section")?.classList.remove("hidden");
+
+  const res = await fetch("/api/monitor/settings", { cache: "no-store" });
+  const cfg = await res.json();
+  _monitorChannels = cfg.channels || [];
+  _monitorInterval = cfg.interval_minutes || 5;
+  document.getElementById("mon-interval").value = _monitorInterval;
+  document.getElementById("mon-save-status").textContent = "";
+  resetMonitorForm();
+  renderMonitorChannelList();
+}
+
+document.getElementById("btn-open-monitor-settings")?.addEventListener("click", openMonitorSettings);
+document.getElementById("btn-back-dashboard")?.addEventListener("click", showAnalytics);
+document.getElementById("mon-cancel-edit-btn")?.addEventListener("click", resetMonitorForm);
+document.getElementById("mon-interval")?.addEventListener("change", () => persistMonitorSettings("Interval diperbarui!"));
+
+document.getElementById("monitor-settings-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const editId = document.getElementById("mon-edit-id").value;
+  const channel = document.getElementById("mon-channel-input").value.trim();
+  if (!channel) return;
+  const entry = {
+    id: editId || Math.random().toString(36).slice(2, 10),
+    channel,
+    notify_new_video: document.getElementById("mon-ch-video").checked,
+    notify_live: document.getElementById("mon-ch-live").checked,
+    enabled: document.getElementById("mon-ch-enabled").checked,
+  };
+  if (editId) {
+    _monitorChannels = _monitorChannels.map((c) => (c.id === editId ? entry : c));
+  } else {
+    _monitorChannels.push(entry);
+  }
+  await persistMonitorSettings(editId ? "Channel diperbarui!" : "Channel ditambahkan!");
+  resetMonitorForm();
+});
+
+document.getElementById("btn-enable-browser-notif")?.addEventListener("click", async () => {
+  if (!("Notification" in window)) {
+    alert("Browser tidak mendukung Desktop Notification.");
+    return;
+  }
+  const perm = await Notification.requestPermission();
+  alert(perm === "granted" ? "Notifikasi Desktop/Browser aktif!" : "Izin notifikasi ditolak.");
+});
+
+document.getElementById("btn-monitor-check")?.addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  btn.textContent = "Mengecek...";
+  try {
+    await fetch("/api/monitor/check", { method: "POST" });
+    await loadMonitorNotifications(true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Cek Sekarang";
+  }
+});
+
+document.getElementById("btn-monitor-read")?.addEventListener("click", async () => {
+  await fetch("/api/monitor/notifications/read", { method: "POST" });
+  loadMonitorNotifications(false);
+});
+
+document.getElementById("btn-monitor-clear")?.addEventListener("click", async () => {
+  await fetch("/api/monitor/notifications", { method: "DELETE" });
+  loadMonitorNotifications(false);
+});
+
+setInterval(() => loadMonitorNotifications(true), 30000);
+
+async function syncQueueFromServer() {
+  try {
+    const res = await fetch("/api/jobs", { cache: "no-store" });
+    if (!res.ok) return;
+    const jobs = await res.json();
+    const byId = new Map(activeQueue.map((item) => [item.jobId, item]));
+    jobs.slice(0, 30).forEach((j) => {
+      const modId = j.module_name || j.module;
+      const existing = byId.get(j.id);
+      if (existing) {
+        existing.data = j;
+        existing.moduleId = modId || existing.moduleId;
+      } else if (j.status === "queued" || j.status === "running" || j.status === "done") {
+        activeQueue.push({ jobId: j.id, moduleId: modId, data: j });
+      }
+      if ((j.status === "queued" || j.status === "running") && modId && !jobsByModule[modId]?.timer) {
+        jobsByModule[modId] = { jobId: j.id, timer: null, data: j };
+        pollModuleJob(modId, j.id);
+      }
+    });
+    saveQueue();
+    renderLiveQueue();
+  } catch (_) {}
+}
+
+document.getElementById("btn-mobile-menu")?.addEventListener("click", () => {
+  document.querySelector(".sidebar")?.classList.toggle("open");
+});
+document.querySelector(".sidebar")?.addEventListener("click", (e) => {
+  if (e.target.closest(".module-btn")) {
+    document.querySelector(".sidebar")?.classList.remove("open");
+  }
+});
+
 init();
+syncQueueFromServer();
+loadMonitorNotifications(false);

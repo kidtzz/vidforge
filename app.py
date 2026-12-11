@@ -344,6 +344,89 @@ def upload_to_tiktok(payload: TikTokUploadRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class InstagramUploadRequest(BaseModel):
+    job_id: str
+    filename: str
+    caption: str = ""
+    account: str = "akun1"
+
+
+@app.post("/api/instagram/upload")
+def upload_to_instagram(payload: InstagramUploadRequest) -> dict[str, Any]:
+    from core.instagram_uploader import upload_instagram_reel
+
+    try:
+        res = upload_instagram_reel(
+            job_id=payload.job_id,
+            filename=payload.filename,
+            caption=payload.caption,
+            account=payload.account,
+        )
+        job = job_queue.get(payload.job_id)
+        if job and job.result and isinstance(job.result.get("videos"), list):
+            for v in job.result["videos"]:
+                if v.get("filename") == payload.filename:
+                    v["ig_uploaded"] = True
+            job._persist()
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/monitor/settings")
+def get_monitor_settings() -> dict[str, Any]:
+    from services.channel_monitor import get_settings
+
+    return get_settings()
+
+
+@app.post("/api/monitor/settings")
+def save_monitor_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    from services.channel_monitor import save_settings, start_monitor_thread
+
+    res = save_settings(payload)
+    start_monitor_thread()
+    return res
+
+
+@app.get("/api/monitor/notifications")
+def get_monitor_notifications() -> dict[str, Any]:
+    from services.channel_monitor import get_notifications, start_monitor_thread
+
+    start_monitor_thread()
+    return get_notifications()
+
+
+@app.post("/api/monitor/check")
+def check_monitor_now() -> dict[str, Any]:
+    from services.channel_monitor import check_channels_now
+
+    return check_channels_now()
+
+
+@app.post("/api/monitor/notifications/read")
+def read_monitor_notifications() -> dict[str, str]:
+    from services.channel_monitor import mark_all_read
+
+    mark_all_read()
+    return {"status": "ok"}
+
+
+@app.delete("/api/monitor/notifications")
+def clear_monitor_notifications() -> dict[str, str]:
+    from services.channel_monitor import clear_notifications
+
+    clear_notifications()
+    return {"status": "cleared"}
+
+
+@app.on_event("shutdown")
+def _on_shutdown() -> None:
+    for job in job_queue.list_all():
+        if job.status in ("queued", "running"):
+            job_queue.cancel(job.id)
+
+
 if __name__ == "__main__":
     import uvicorn
 
