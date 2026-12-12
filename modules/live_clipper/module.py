@@ -325,11 +325,11 @@ def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
 
         chunk_path = job.output_dir / f"_live_chunk_{idx + 1}.ts"
         try:
-            rec_args = ["-i", video_url]
+            rec_args = ["-live_start_index", "-20", "-i", video_url] if "m3u8" in video_url else ["-i", video_url]
             if audio_url:
                 rec_args.extend(["-i", audio_url, "-map", "0:v:0", "-map", "1:a:0"])
             if audio_url is None:
-                rec_args.extend(["-t", str(chunk_seconds), "-c", "copy", str(chunk_path)])
+                rec_args.extend(["-t", str(chunk_seconds), "-c", "copy", "-avoid_negative_ts", "make_zero", str(chunk_path)])
             else:
                 rec_args.extend([
                     "-t", str(chunk_seconds),
@@ -344,7 +344,7 @@ def run(input_data: dict[str, Any], job: Job) -> dict[str, Any]:
             except Exception as rec_err:
                 job.log(f"Stream URL kedaluwarsa/putus, mencoba refresh URL... ({rec_err})")
                 video_url, audio_url, _, _ = _get_live_stream_info(url)
-                rec_args = ["-i", video_url]
+                rec_args = ["-live_start_index", "-20", "-i", video_url] if "m3u8" in video_url else ["-i", video_url]
                 if audio_url:
                     rec_args.extend(["-i", audio_url])
                 if audio_url is None:

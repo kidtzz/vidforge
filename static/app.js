@@ -240,7 +240,7 @@ async function init() {
 }
 
 function renderSidebar() {
-  const order = ["youtube_clips", "ai_animation", "affiliate_video"];
+  const order = ["youtube_clips", "live_clipper", "ai_animation", "affiliate_video"];
   modules.sort((a, b) => {
     const ia = order.indexOf(a.id);
     const ib = order.indexOf(b.id);
@@ -248,7 +248,7 @@ function renderSidebar() {
   });
   moduleListEl.innerHTML = "";
   modules.forEach((mod) => {
-    if (mod.id === "live_clipper") {
+    if (mod.id === "ai_animation") {
       const sep = document.createElement("div");
       sep.style.cssText = "border-top:1px solid var(--border);margin:6px 0;";
       moduleListEl.appendChild(sep);
